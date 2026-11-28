@@ -113,6 +113,9 @@ at `skill://<theme>/<name>/<file-path>` (the `SKILL.md` at
   base64. Files whose names start with `.`, `__pycache__` and symbolic links
   are never served. `skill://<theme>/<name>` still reads the `SKILL.md`.
 
+The server reuses what it read from the hub for up to a second, so a change to
+the hub's files shows in listings and reads within that second.
+
 A skill is listed only when its frontmatter is in the strict YAML subset that
 every common parser reads the same way (so a host comparing it with the file
 sees no difference), its `name` matches the index entry and the Agent Skills

@@ -1356,7 +1356,12 @@ class SkillsMCPServer:
 
     def handle_tools_call(self, params):
         tool_name = params.get("name")
-        args = params.get("arguments") or {}
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        elif not isinstance(args, dict):
+            # Every tool reads its arguments as an object.
+            raise McpError(INVALID_PARAMS, "Argument 'arguments' must be an object")
         handler = self._tools.get(tool_name)
         if handler is None or not self._tool_enabled(tool_name):
             # Fixed text: never echo the caller-supplied name.

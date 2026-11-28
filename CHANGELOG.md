@@ -12,6 +12,24 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Fixed
+
+- Every keep-alive HTTP request waited ~40 ms (Nagle's algorithm against the
+  client's delayed ACK): connections now set `TCP_NODELAY`.
+- A burst of new connections could be reset: the listen backlog was 5, now 256.
+- `tools/call` with `arguments` that isn't an object returned an internal
+  error; it is now `-32602`.
+
+### Changed
+
+- The Skills extension reuses each skill's file list and entry for 1 second
+  (one thread refreshes while others keep the previous value), and `index.json`
+  is parsed again only when it changes: `skills/list` no longer reads the whole
+  hub on every call. A change to the hub shows within that second.
+- A token check on the Postgres OAuth store is one round trip, not two.
+- `docs/load-test.md` and `scripts/loadgen.py`: the load test and its results
+  (120 workers: 209 → 397 req/s, p95 1.76 s → 0.50 s, no resets).
+
 ### Changed
 
 - **Breaking for deployments:** `nuvel-mcp serve --transport http` with

@@ -661,6 +661,9 @@ class McpHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address = True  # SO_REUSEADDR
     daemon_threads = True
+    # socketserver's default listen backlog is 5: a burst of new connections
+    # overflows it and clients see resets. Room for a full set of connections.
+    request_queue_size = 256
 
     def __init__(self, address, mcp: SkillsMCPServer, config: HttpConfig,
                  oauth_provider: OAuthProvider | None):
@@ -794,6 +797,11 @@ class _HeaderTap:
 class McpRequestHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
+        # A response goes out as headers then body: with Nagle's algorithm on,
+        # the body waits for the client's delayed ACK (~40 ms) on every
+        # keep-alive request. Send each write at once.
+        with contextlib.suppress(OSError):
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # Reads go through a wall-clock deadline (see handle_one_request); SSE
         # streams only write, so they are unaffected.
         self.connection.settimeout(self.server.config.read_timeout)

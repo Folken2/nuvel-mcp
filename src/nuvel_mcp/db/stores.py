@@ -299,12 +299,16 @@ class PostgresOAuthStore:
             ) from None
 
     def _snapshot(self) -> dict:
+        # The common case is one round trip: the counter, unchanged. Only a
+        # reload needs the REPEATABLE READ transaction (consistent tables).
         with self._errors(), self.db.connection() as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             version = self._counter(conn)
             cached = self._cached
             if cached is not None and cached[1] == version:
                 return cached[0]
+        with self._errors(), self.db.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            version = self._counter(conn)
             data = self._load(conn)
         self._remember(data, version)
         return data
