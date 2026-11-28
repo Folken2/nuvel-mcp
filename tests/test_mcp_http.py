@@ -1071,15 +1071,19 @@ def test_dispatch_resets_the_principal_after_a_handler_raises():
 
     from nuvel_mcp.usage import current_country, current_session_client
 
+    from nuvel_mcp.protocol.legacy import LegacySession, current_session
+
     fake = SimpleNamespace(_dispatch_each=boom, _country=lambda: "DE")
+    fake._as_caller = lambda i, s: McpRequestHandler._as_caller(fake, i, s)
     info = SimpleNamespace(tenant="tenant-a")
-    session = SimpleNamespace(client_info={"client_name": "x"})
+    session = SimpleNamespace(client_info={"client_name": "x"}, legacy=LegacySession())
     assert current_principal.get() is None
     with pytest.raises(RuntimeError):
         McpRequestHandler._dispatch_all(fake, [{}], info, session)
     assert seen == ["tenant-a"]
     assert current_principal.get() is None
     assert current_session_client.get() is None and current_country.get() is None
+    assert current_session.get() is None
 
 
 def test_sessions_at_or_over_the_connection_cap_warn_at_startup(hub, tmp_path, capsys):

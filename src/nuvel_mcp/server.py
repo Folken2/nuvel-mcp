@@ -63,7 +63,7 @@ from nuvel_mcp.extensions import apps as apps_ext
 from nuvel_mcp.extensions import skills as skills_ext
 from nuvel_mcp.extensions import tasks as tasks_ext
 from nuvel_mcp.installer import install_skill
-from nuvel_mcp.protocol import envelope, kernel, mrtr, subscriptions, versions
+from nuvel_mcp.protocol import envelope, kernel, legacy, mrtr, subscriptions, versions
 from nuvel_mcp.protocol.errors import (  # noqa: F401 - re-exported for the transports
     HTTP_STATUS,
     INTERNAL_ERROR,
@@ -555,6 +555,8 @@ class SkillsMCPServer:
         # The stdio session's client app (from its initialize); HTTP sessions
         # keep their own (usage.current_session_client).
         self._stdio_client: dict = {}
+        # What the stdio session's initialize negotiated (HTTP sessions keep their own).
+        self._stdio_legacy = legacy.LegacySession()
         # ip -> two-letter country or None (nuvel_mcp.geoip), set by the CLI
         # when a GeoIP table is configured. Used by the HTTP transport only.
         self.country_lookup = None
@@ -2078,14 +2080,59 @@ class SkillsMCPServer:
             result = self._call(method, handler, params)
         except McpError as exc:
             return error_response(msg_id, exc.code, exc.message, exc.data)
-        except mrtr.InputRequired:
-            # A legacy session has no inline way to ask for input.
-            return error_response(msg_id, INVALID_REQUEST,
-                                  "This request needs input from the client, which needs "
-                                  f"protocol version {versions.LATEST_MODERN}")
+        except mrtr.InputRequired as needed:
+            # No retry in a legacy session: the transport asks the client itself
+            # (see protocol.legacy), when this session can be asked at all.
+            if is_notification:
+                return None
+            return self._legacy_ask(msg_id, method, params, needed, {})
         if is_notification:
             return None
+        if method == "initialize":
+            session = self._legacy_session()
+            session.version = result.get("protocolVersion")
+            caps = params.get("capabilities") if isinstance(params, dict) else None
+            session.capabilities = caps if isinstance(caps, dict) else {}
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+    def _legacy_session(self) -> legacy.LegacySession:
+        session = legacy.current_session.get()
+        return self._stdio_legacy if session is None else session
+
+    def _legacy_ask(self, msg_id, method, params, needed, answers):
+        """The pending Ask for a legacy session, or the error saying why it
+        can't be asked (the call keeps the method's error on the wire)."""
+        if method not in mrtr.METHODS:
+            log(f"Internal error in {method}: input requested where the protocol allows none")
+            return error_response(msg_id, INTERNAL_ERROR, "Internal error")
+        if not needed.requests or set(needed.requests) & set(answers):
+            log(f"Internal error in {method}: no input asked for, or an answered key reused")
+            return error_response(msg_id, INTERNAL_ERROR, "Internal error")
+        session = self._legacy_session()
+        why = legacy.refusal(session, needed.requests)
+        if why is not None:
+            return error_response(msg_id, INVALID_REQUEST, why)
+        return legacy.Ask(msg_id, method, params, session, needed.requests, needed.state,
+                          answers=dict(answers))
+
+    def resume_ask(self, ask: legacy.Ask):
+        """Run a legacy call again with the client's answers: its response, or
+        another Ask when the handler needs more."""
+        if ask.failed:
+            return error_response(ask.msg_id, INVALID_REQUEST,
+                                  "The client did not answer the server's request")
+        reset = envelope.current_request.set(ask.context())
+        reset_session = legacy.current_session.set(ask.session)
+        try:
+            result = self._call(ask.method, self._methods[ask.method], ask.params)
+        except McpError as exc:
+            return error_response(ask.msg_id, exc.code, exc.message, exc.data)
+        except mrtr.InputRequired as needed:
+            return self._legacy_ask(ask.msg_id, ask.method, ask.params, needed, ask.answers)
+        finally:
+            legacy.current_session.reset(reset_session)
+            envelope.current_request.reset(reset)
+        return {"jsonrpc": "2.0", "id": ask.msg_id, "result": result}
 
     def _dispatch_modern(self, message, msg_id, method, is_notification):
         """A 2026-07-28 request: its envelope, not a session, says who is asking."""
@@ -2107,8 +2154,9 @@ class SkillsMCPServer:
         try:
             if self._runs_as_task(method, params, context):
                 result = self.tasks.create(
-                    params["name"], lambda: self._call(method, self.handle_tools_call, params),
-                    on_done=lambda task_id: self.subscriptions.poke())
+                    params["name"], self._task_work(method, params, context),
+                    on_done=lambda task_id: self.subscriptions.poke(),
+                    check_input=lambda requests: mrtr.check_capabilities(context, requests))
             else:
                 result = self._call(method, handler, params)
         except McpError as exc:
@@ -2122,6 +2170,18 @@ class SkillsMCPServer:
             envelope.current_request.reset(reset)
         result = kernel.finish(method, result, SERVER_INFO, self.cache_scope)
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+    def _task_work(self, method, params, context):
+        """A task tool's run: the tool with the answers and state of the round
+        (none on the first), as the request that created the task."""
+        def work(answers, state):
+            round_context = dataclasses.replace(context, input_responses=answers, state=state)
+            reset = envelope.current_request.set(round_context)
+            try:
+                return self._call(method, self.handle_tools_call, params)
+            finally:
+                envelope.current_request.reset(reset)
+        return work
 
     def _runs_as_task(self, method, params, context) -> bool:
         """A task tool, called by a client that declared Tasks on this request."""
@@ -2204,6 +2264,7 @@ class SkillsMCPServer:
                 _write_message(stdout, message)
 
         listens: dict = {}  # listen request id -> Subscription
+        asked: dict = {}    # server request id -> the legacy Ask waiting on it
         where = self.loader.skills_dir if self.loader is not None else "none (feedback-only)"
         log(f"nuvel-skills MCP server starting (skills_dir={where})")
         for line in stdin:
@@ -2215,6 +2276,15 @@ class SkillsMCPServer:
             except (ValueError, RecursionError) as exc:  # bad JSON, an int over the digit limit, nesting too deep
                 log(f"Parse error: {type(exc).__name__}")  # never the line's content
                 write(error_response(None, PARSE_ERROR, "Parse error"))
+                continue
+
+            if (isinstance(message, dict) and "method" not in message
+                    and isinstance(message.get("id"), str) and message["id"] in asked):
+                # A reply to a request the server sent on this channel for a
+                # legacy call (no token: the gate checks the client's requests).
+                ask = asked.pop(message["id"])
+                if ask.receive(message):
+                    self._answered(ask, asked, write)
                 continue
 
             if self.gate is not None:
@@ -2235,6 +2305,9 @@ class SkillsMCPServer:
                 continue
 
             response = self.dispatch(message)
+            if isinstance(response, legacy.Ask):
+                self._send_ask(response, asked, write)
+                continue
             if isinstance(response, subscriptions.Listen):
                 listens[_id_key(response.subscription.id)] = response.subscription
                 threading.Thread(target=self._pump, args=(response, write), daemon=True,
@@ -2244,6 +2317,19 @@ class SkillsMCPServer:
         for sub in listens.values():
             self._end_listen(sub)
         log("nuvel-skills MCP server: EOF on stdin, shutting down.")
+
+    @staticmethod
+    def _send_ask(ask, asked: dict, write) -> None:
+        for request in ask.outgoing():
+            asked[request["id"]] = ask
+            write(request)
+
+    def _answered(self, ask, asked: dict, write) -> None:
+        response = self.resume_ask(ask)
+        if isinstance(response, legacy.Ask):
+            self._send_ask(response, asked, write)
+        else:
+            write(response)
 
     def _end_listen(self, sub) -> None:
         """The client ended it: no further message for it, not even a result."""

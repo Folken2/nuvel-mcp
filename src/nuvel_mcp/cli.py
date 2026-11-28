@@ -420,6 +420,14 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
         if error:
             print(f"Error: {error}", file=sys.stderr)
             return 2
+    if config.public_url and server.state_sealer.ephemeral:
+        # A deployment (it has a public URL) may run replicas or restart under a
+        # client mid-call: a per-process key would refuse its retries.
+        print("Error: NUVEL_MCP_STATE_KEY is required when NUVEL_MCP_PUBLIC_URL is set: "
+              "the key that seals the state of multi round-trip requests, the same on "
+              "every replica. Generate one with: python3 -c \"import base64, os; "
+              "print(base64.b64encode(os.urandom(32)).decode())\"", file=sys.stderr)
+        return 2
     try:
         serve_http(server, args.host, args.port, config, provider, no_auth=args.no_auth)
     except OSError as exc:

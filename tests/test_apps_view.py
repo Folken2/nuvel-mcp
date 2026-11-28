@@ -117,8 +117,11 @@ def _browser_ready() -> bool:
     return probe.returncode == 0
 
 
-@pytest.mark.skipif(not _browser_ready(), reason="needs Node and Playwright")
 def test_the_view_in_a_browser(hub, tmp_path):
+    if not _browser_ready():
+        if os.environ.get("NUVEL_MCP_REQUIRE_BROWSER") == "1":  # the CI browser job
+            pytest.fail("NUVEL_MCP_REQUIRE_BROWSER=1 but Node Playwright is not available")
+        pytest.skip("needs Node and Playwright")
     httpd, thread = start(hub, no_auth=True)
     shots = Path(os.environ.get("NUVEL_MCP_SCREENSHOT_DIR") or tmp_path)
     shots.mkdir(parents=True, exist_ok=True)

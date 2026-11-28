@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from nuvel_mcp.protocol.errors import INTERNAL_ERROR, McpError
+from nuvel_mcp.protocol.mrtr import InputRequired
 from nuvel_mcp.tasks.store import TERMINAL, TaskStore
 
 WORKERS_ENV = "NUVEL_MCP_TASK_WORKERS"
@@ -34,6 +35,13 @@ INTERRUPTED = {"code": INTERNAL_ERROR, "message": "The task was interrupted: its
 
 _cancel: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
     "nuvel_mcp_task_cancel", default=None)
+
+
+def _error(exc: McpError) -> dict:
+    error = {"code": exc.code, "message": exc.message}
+    if exc.data is not None:
+        error["data"] = exc.data
+    return error
 
 
 class TaskCancelled(Exception):
@@ -81,8 +89,11 @@ class TaskRunner:
             return task_id in self._live
 
     def submit(self, task_id: str, work: Callable[[], dict],
-               on_done: Callable[[str], None] | None = None) -> None:
-        """Run *work* (returns a CallToolResult, raises McpError) as the task."""
+               on_done: Callable[[str], None] | None = None,
+               on_input: Callable[[InputRequired], dict] | None = None) -> None:
+        """Run *work* (returns a CallToolResult, raises McpError) as the task.
+        When it raises InputRequired, *on_input* turns that into the record's
+        fields (status input_required); without one, the task fails."""
         event = threading.Event()
         with self._lock:
             self._live[task_id] = event
@@ -91,9 +102,9 @@ class TaskRunner:
                                               daemon=True)
                 self._beat.start()
         context = contextvars.copy_context()
-        self._pool.submit(context.run, self._run, task_id, event, work, on_done)
+        self._pool.submit(context.run, self._run, task_id, event, work, on_done, on_input)
 
-    def _run(self, task_id, event, work, on_done) -> None:
+    def _run(self, task_id, event, work, on_done, on_input=None) -> None:
         store = self.store()
         token = _cancel.set(event)
         try:
@@ -104,11 +115,21 @@ class TaskRunner:
                     fields = {"status": "completed", "result": work()}
                 except TaskCancelled:
                     fields = {"status": "cancelled"}
+                except InputRequired as needed:
+                    # Inside this handler the catch-alls below don't apply: any
+                    # failure of the hook must still end the task, never leave it working.
+                    try:
+                        if on_input is None:
+                            raise McpError(INTERNAL_ERROR, "Internal error")
+                        fields = on_input(needed)
+                    except McpError as exc:
+                        fields = {"status": "failed", "error": _error(exc)}
+                    except Exception as exc:  # noqa: BLE001
+                        _log(f"task: {type(exc).__name__} asking for input")
+                        fields = {"status": "failed",
+                                  "error": {"code": INTERNAL_ERROR, "message": "Internal error"}}
                 except McpError as exc:
-                    error = {"code": exc.code, "message": exc.message}
-                    if exc.data is not None:
-                        error["data"] = exc.data
-                    fields = {"status": "failed", "error": error}
+                    fields = {"status": "failed", "error": _error(exc)}
                 except Exception as exc:  # noqa: BLE001 - a task never kills its worker
                     _log(f"task: {type(exc).__name__} in a task")  # never the result or args
                     fields = {"status": "failed",
@@ -118,7 +139,10 @@ class TaskRunner:
         finally:
             _cancel.reset(token)
             with self._lock:
-                self._live.pop(task_id, None)
+                # Only our own run: a resumed task may already be live again
+                # under the same id, and its entry must stay.
+                if self._live.get(task_id) is event:
+                    del self._live[task_id]
             if on_done is not None:
                 on_done(task_id)
 
@@ -144,8 +168,8 @@ class TaskRunner:
         """*record*, or failed when its runner is gone: a task working in no live
         process (this one not running it, or another one silent for three
         heartbeats) can't finish."""
-        if record["status"] in TERMINAL:
-            return record
+        if record["status"] in TERMINAL or record["status"] == "input_required":
+            return record  # waiting for the client is not running: no worker to lose
         now = time.time() if now is None else now
         if record.get("runner") == self.run_id:
             orphaned = not self.is_live(record["task_id"])

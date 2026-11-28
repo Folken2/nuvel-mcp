@@ -347,3 +347,155 @@ def test_tasks_on_postgres_end_to_end(hub, pg_db):
     server = SkillsMCPServer(SkillsLoader.from_base(hub), task_store=PostgresTaskStore(pg_db))
     task_id = call(server, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]["taskId"]
     assert json.loads(wait(server, task_id)["result"]["content"][0]["text"]) == AUDIT
+
+
+# --- tasks that ask for input --------------------------------------------------------------
+
+from nuvel_mcp.protocol import envelope, mrtr  # noqa: E402
+
+ELICIT = {"elicitation": {"form": {}}}
+ASK_CAPS = {**CAPS, **ELICIT}
+
+
+def _question(key, text):
+    return {key: {"method": "elicitation/create", "params": {
+        "mode": "form", "message": text,
+        "requestedSchema": {"type": "object", "properties": {"v": {"type": "string"}}}}}}
+
+
+def _asking_tool(rounds):
+    """Asks each round's questions in turn, then returns every answer and its state."""
+    def tool(args):
+        context = envelope.current_request.get()
+        answered = context.input_responses
+        for number, questions in enumerate(rounds):
+            if not set(questions) <= set(answered):
+                raise mrtr.InputRequired(
+                    {k: v for k, v in questions.items() if k not in answered},
+                    state={"round": number})
+        return {"answers": {k: v["content"]["v"] for k, v in answered.items()},
+                "state": context.state}
+    return tool
+
+
+def answer(value):
+    return {"action": "accept", "content": {"v": value}}
+
+
+def ask(server, tool="ask", caps=ASK_CAPS):
+    created = call(server, "tools/call", {"name": tool, "arguments": {}}, caps=caps)["result"]
+    return created["taskId"]
+
+
+def test_a_task_asks_waits_and_finishes_with_the_answers(server):
+    add_tool(server, "ask", _asking_tool([_question("name", "Your name?")]))
+    task_id = ask(server)
+    waiting = wait(server, task_id, until=("input_required",))
+    assert waiting["inputRequests"] == _question("name", "Your name?")
+    assert waiting["statusMessage"] == "Waiting for input"
+    ack = call(server, "tasks/update", {"taskId": task_id,
+                                        "inputResponses": {"name": answer("Ada")}}, caps=ASK_CAPS)
+    assert ack["result"]["resultType"] == "complete"
+    done = wait(server, task_id)
+    assert done["status"] == "completed" and "inputRequests" not in done
+    assert json.loads(done["result"]["content"][0]["text"]) == {
+        "answers": {"name": "Ada"}, "state": {"round": 0}}
+
+
+def test_answers_can_come_one_at_a_time_and_unknown_keys_are_ignored(server):
+    add_tool(server, "ask", _asking_tool([{**_question("a", "A?"), **_question("b", "B?")},
+                                          _question("c", "C?")]))
+    task_id = ask(server)
+    wait(server, task_id, until=("input_required",))
+    call(server, "tasks/update", {"taskId": task_id, "inputResponses": {
+        "a": answer("1"), "zzz": answer("ignored")}}, caps=ASK_CAPS)
+    still = call(server, "tasks/get", {"taskId": task_id}, caps=ASK_CAPS)["result"]
+    assert still["status"] == "input_required" and set(still["inputRequests"]) == {"b"}
+    call(server, "tasks/update", {"taskId": task_id, "inputResponses": {"b": answer("2")}},
+         caps=ASK_CAPS)
+    second = wait(server, task_id, until=("input_required",))
+    assert set(second["inputRequests"]) == {"c"}  # the next round
+    call(server, "tasks/update", {"taskId": task_id, "inputResponses": {"c": answer("3")}},
+         caps=ASK_CAPS)
+    done = json.loads(wait(server, task_id)["result"]["content"][0]["text"])
+    assert done == {"answers": {"a": "1", "b": "2", "c": "3"}, "state": {"round": 1}}
+
+
+def test_a_kind_of_input_the_client_did_not_declare_fails_the_task(server):
+    add_tool(server, "ask", _asking_tool([_question("name", "Your name?")]))
+    task_id = ask(server, caps=CAPS)  # tasks, but no elicitation
+    failed = wait(server, task_id)
+    assert failed["status"] == "failed" and failed["error"]["code"] == -32021
+
+
+def test_a_reused_key_fails_the_task(server):
+    def stubborn(args):
+        raise mrtr.InputRequired(_question("k", "Again?"))
+
+    add_tool(server, "ask", stubborn)
+    task_id = ask(server)
+    wait(server, task_id, until=("input_required",))
+    call(server, "tasks/update", {"taskId": task_id, "inputResponses": {"k": answer("x")}},
+         caps=ASK_CAPS)
+    assert wait(server, task_id)["error"] == {"code": -32603, "message": "Internal error"}
+
+
+def test_cancelling_a_waiting_task_cancels_it_at_once(server):
+    add_tool(server, "ask", _asking_tool([_question("name", "Your name?")]))
+    task_id = ask(server)
+    wait(server, task_id, until=("input_required",))
+    call(server, "tasks/cancel", {"taskId": task_id}, caps=ASK_CAPS)
+    assert call(server, "tasks/get", {"taskId": task_id}, caps=ASK_CAPS)["result"]["status"] \
+        == "cancelled"
+    call(server, "tasks/update", {"taskId": task_id, "inputResponses": {"name": answer("x")}},
+         caps=ASK_CAPS)
+    assert call(server, "tasks/get", {"taskId": task_id}, caps=ASK_CAPS)["result"]["status"] \
+        == "cancelled"
+
+
+def test_a_waiting_task_is_not_orphaned_but_cannot_resume_after_a_restart(hub):
+    first = SkillsMCPServer(SkillsLoader.from_base(hub))
+    add_tool(first, "ask", _asking_tool([_question("name", "Your name?")]))
+    task_id = ask(first)
+    wait(first, task_id, until=("input_required",))
+    again = SkillsMCPServer(SkillsLoader.from_base(hub))  # the process restarted
+    assert call(again, "tasks/get", {"taskId": task_id}, caps=ASK_CAPS)["result"]["status"] \
+        == "input_required"
+    call(again, "tasks/update", {"taskId": task_id, "inputResponses": {"name": answer("x")}},
+         caps=ASK_CAPS)
+    failed = call(again, "tasks/get", {"taskId": task_id}, caps=ASK_CAPS)["result"]
+    assert failed["status"] == "failed" and failed["error"] == task_runner.INTERRUPTED
+
+
+def test_a_listener_hears_the_questions(server):
+    add_tool(server, "ask", _asking_tool([_question("name", "Your name?")]))
+    gate = threading.Event()
+    original = server._tools["ask"]
+    server._tools["ask"] = lambda args: gate.wait(TIMEOUT) and original(args)
+    task_id = ask(server)
+    opened = server.dispatch(modern(subs.METHOD, {"notifications": {"taskIds": [task_id]}},
+                                    msg_id=6, caps=ASK_CAPS))
+    gate.set()
+    note = subs.notification(6, opened.subscription.outbox.get(timeout=TIMEOUT))
+    assert note["params"]["status"] == "input_required"
+    assert note["params"]["inputRequests"] == _question("name", "Your name?")
+    server.subscriptions.close(opened.subscription)
+
+
+def test_a_broken_input_hook_still_ends_the_task(tmp_path):
+    from nuvel_mcp.tasks.store import LocalTaskStore, new_record as record_for
+
+    store = LocalTaskStore(tmp_path)
+    runner = task_runner.TaskRunner(lambda: store, workers=1)
+    store.create(record_for("9" * 32, None, "x", 60, runner.run_id))
+    done = threading.Event()
+
+    def work():
+        raise mrtr.InputRequired(_question("k", "?"))
+
+    def hook(needed):
+        raise NameError("a bug in the hook")
+
+    runner.submit("9" * 32, work, on_done=lambda task_id: done.set(), on_input=hook)
+    assert done.wait(TIMEOUT)
+    assert store.get("9" * 32)["error"] == {"code": -32603, "message": "Internal error"}
