@@ -441,6 +441,78 @@ class StreamSlots:
             return len(self._open.get(key, ())), len(self._draining.get(key, ()))
 
 
+class ConnectionSlots:
+    """The global connection cap, which gives way to new callers by closing
+    the longest-idle connection.
+
+    A connection is *waiting* from accept until its request's headers are in,
+    and again between keep-alive requests; it is *busy* from then until its
+    response is written (an SSE stream stays busy). When every slot is taken,
+    ``admit`` shuts down the connection that has waited longest, if it has
+    waited at least ``min_idle`` seconds, and admits the new one; only a cap
+    full of busy connections refuses. So connections that open and send
+    nothing (or half a request line) cannot hold every slot.
+
+    An evicted connection stops counting at once; its thread ends as soon as
+    its read sees the shutdown.
+    """
+
+    def __init__(self, limit: int, min_idle: float = 1.0):
+        self.limit = limit
+        self.min_idle = min_idle
+        self._lock = threading.Lock()
+        # socket -> monotonic time it started waiting, or None while busy.
+        # Insertion order doubles as age order for a fair, cheap scan.
+        self._open: dict = {}
+
+    @property
+    def free(self) -> int:
+        with self._lock:
+            return self.limit - len(self._open)
+
+    def admit(self, sock) -> bool:
+        """Take a slot for ``sock`` (as waiting); False when the cap is full
+        of busy connections or of connections that only just started waiting."""
+        victim = None
+        with self._lock:
+            if len(self._open) >= self.limit:
+                now = time.monotonic()
+                oldest = None
+                for other, since in self._open.items():
+                    if since is not None and now - since >= self.min_idle and (
+                            oldest is None or since < oldest):
+                        victim, oldest = other, since
+                if victim is None:
+                    return False
+                del self._open[victim]
+            self._open[sock] = time.monotonic()
+        if victim is not None:
+            with contextlib.suppress(OSError):
+                victim.shutdown(socket.SHUT_RDWR)
+        return True
+
+    def waiting(self, sock) -> None:
+        with self._lock:
+            if sock in self._open:
+                self._open[sock] = time.monotonic()
+
+    def busy(self, sock) -> bool:
+        """Mark ``sock`` busy; False if it was evicted (its request is dropped)."""
+        with self._lock:
+            if sock not in self._open:
+                return False
+            self._open[sock] = None
+            return True
+
+    def holds(self, sock) -> bool:
+        with self._lock:
+            return sock in self._open
+
+    def release(self, sock) -> None:
+        with self._lock:
+            self._open.pop(sock, None)
+
+
 class KeyedLimiter:
     """Concurrent holders per key (a principal, an IP), at most ``limit`` each.
 
@@ -683,7 +755,7 @@ class McpHTTPServer(ThreadingHTTPServer):
         # Open SSE streams per principal (GET /mcp and GET /sse alike).
         self.principal_streams = StreamSlots(config.max_streams_per_principal)
         self.stopping = threading.Event()
-        self._slots = threading.BoundedSemaphore(config.max_connections)
+        self.slots = ConnectionSlots(config.max_connections)
         # Per caller IP: connections by TCP peer here in the accept loop, or,
         # behind a trusted proxy, in-flight requests by X-Forwarded-For (see
         # McpRequestHandler._ip_slot).
@@ -708,14 +780,15 @@ class McpHTTPServer(ThreadingHTTPServer):
         self.shutdown_request(request)
 
     def process_request(self, request, client_address) -> None:
-        # Cap handler threads: when full, answer 503 without spawning one.
-        if not self._slots.acquire(blocking=False):
+        # Cap handler threads: when full of busy connections, answer 503
+        # without spawning one (idle ones give way, see ConnectionSlots).
+        if not self.slots.admit(request):
             self._refuse(request, b"503 Service Unavailable")
             return
         # One peer over its share: 429, as cheaply.
         peer = self._peer_key(client_address)
         if peer is not None and not self.per_ip.acquire(peer):
-            self._slots.release()
+            self.slots.release(request)
             self._refuse(request, b"429 Too Many Requests")
             return
         try:
@@ -723,7 +796,7 @@ class McpHTTPServer(ThreadingHTTPServer):
         except BaseException:
             if peer is not None:
                 self.per_ip.release(peer)
-            self._slots.release()
+            self.slots.release(request)
             raise
 
     def process_request_thread(self, request, client_address) -> None:
@@ -733,7 +806,7 @@ class McpHTTPServer(ThreadingHTTPServer):
             peer = self._peer_key(client_address)
             if peer is not None:
                 self.per_ip.release(peer)
-            self._slots.release()
+            self.slots.release(request)
 
     @property
     def url(self) -> str:
@@ -829,16 +902,28 @@ class McpRequestHandler(BaseHTTPRequestHandler):
             # into 502s). The short header deadline starts at the next
             # request's first byte (see parse_request for the body).
             self.rfile.arm(config.request_deadline, first_byte_window=config.header_deadline)
+        if self._served_a_request:
+            self.server.slots.waiting(self.connection)  # idle until the next headers
         super().handle_one_request()
         self._served_a_request = True
 
     def parse_request(self) -> bool:
         self._expects_continue = False
+        if not self.server.slots.holds(self.connection):
+            # Evicted (see ConnectionSlots): what was read is cut off, and
+            # the socket is shut down, so there is no one to answer.
+            self.close_connection = True
+            return False
         tap = _HeaderTap(self.rfile)
         self._raw_header_lines = tap.lines
         self.rfile = tap
         try:
-            return super().parse_request()
+            parsed = super().parse_request()
+            if parsed and not self.server.slots.busy(self.connection):
+                # Evicted while its headers arrived: the socket is shut down.
+                self.close_connection = True
+                return False
+            return parsed
         finally:
             self.rfile = tap._fp
             started = self.rfile.first_byte_at

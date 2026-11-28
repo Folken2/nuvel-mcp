@@ -288,6 +288,7 @@ All are optional. Command-line flags, where they exist, take precedence.
 | `NUVEL_MCP_GEOIP_CSV` | unset | DB-IP country CSV for the usage log's country. |
 | `NUVEL_MCP_RECORD_COUNTRY` | `1` | `0` stops recording the country. |
 | `NUVEL_MCP_OAUTH_STORE` | `~/.nuvel/oauth.json` | OAuth store file (without a database). |
+| `NUVEL_MCP_OAUTH_RECHECK_MS` | `500` | With a database: milliseconds a token check trusts the last read of the OAuth store's change counter (0 to 5000; 0 reads it on every check). A client created or revoked by another process or replica is seen within this time; this process's own changes at once. |
 | `NUVEL_MCP_PUBLIC_URL` | unset | Public base URL of a remote HTTP server (OAuth resource and issuer). |
 | `NUVEL_MCP_ACCESS_TOKEN` | unset | Bearer token the stdio server checks with `--require-auth`. |
 | `NUVEL_MCP_TASK_TTL` | `86400` | Seconds a task and its result are kept (60 to 604800). |
@@ -304,7 +305,7 @@ All are optional. Command-line flags, where they exist, take precedence.
 | `NUVEL_MCP_ALLOWED_ORIGINS` | unset | Comma-separated extra `Origin` values the HTTP transport accepts. |
 | `NUVEL_MCP_TRUST_FORWARDED_FOR` | unset | `1` takes the caller's IP from `X-Forwarded-For` (only behind a proxy that appends it). |
 | `NUVEL_MCP_MAX_BODY_BYTES` | `1048576` | Request body cap. |
-| `NUVEL_MCP_MAX_CONNECTIONS` | `128` | Concurrent connections; excess gets `503`. |
+| `NUVEL_MCP_MAX_CONNECTIONS` | `128` | Concurrent connections. When full, the longest-idle connection (waiting 1 s or more for its next request) is closed to admit a new one; with none idle, excess gets `503`. |
 | `NUVEL_MCP_MAX_CONNECTIONS_PER_IP` | `16` | Concurrent connections per client IP. |
 | `NUVEL_MCP_MAX_SESSIONS` | `64` | Open MCP sessions. |
 | `NUVEL_MCP_MAX_SESSIONS_PER_PRINCIPAL` | `8` | Open sessions per OAuth principal. |

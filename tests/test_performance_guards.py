@@ -119,6 +119,15 @@ class _FakeConn:
                 return iter(())
         return Result()
 
+    @contextmanager
+    def cursor(self):
+        log = self.log
+
+        class Cursor:
+            def executemany(self, sql, rows):
+                log.append(sql.split()[0])
+        yield Cursor()
+
 
 class _FakeDb:
     driver_error = OSError
@@ -132,6 +141,9 @@ class _FakeDb:
     def table(self, name):
         return name
 
+    def jsonb(self, value):
+        return value
+
     @contextmanager
     def connection(self):
         yield _FakeConn(self.log, self.version)
@@ -141,7 +153,7 @@ def test_a_warm_token_check_is_one_statement():
     from nuvel_mcp.db.stores import PostgresOAuthStore
 
     db = _FakeDb()
-    store = PostgresOAuthStore(db)
+    store = PostgresOAuthStore(db, recheck_s=0)
     with store.reading():
         pass  # cold: loads the tables
     db.log.clear()
@@ -153,3 +165,140 @@ def test_a_warm_token_check_is_one_statement():
     with store.reading():
         pass
     assert db.log[:3] == ["SELECT", "SET", "SELECT"]
+
+
+def test_token_checks_within_the_recheck_window_skip_the_database(monkeypatch):
+    from nuvel_mcp.db import stores
+
+    clock = [100.0]
+    monkeypatch.setattr(stores.time, "monotonic", lambda: clock[0])
+    db = _FakeDb()
+    store = stores.PostgresOAuthStore(db, recheck_s=0.5)
+    with store.reading():
+        pass  # cold load
+    db.log.clear()
+    for _ in range(50):
+        clock[0] += 0.009
+        with store.reading():
+            pass
+    assert db.log == []  # 0.45 s of token checks: no round trip
+    db.version = 2  # another replica revoked a token
+    clock[0] += 0.06  # the window has passed: seen on the next check
+    with store.reading():
+        pass
+    assert db.log[:3] == ["SELECT", "SET", "SELECT"]
+    db.log.clear()
+    with store.transaction() as data:
+        data["clients"] = {"c": {"client_id": "c"}}
+    db.log.clear()
+    with store.reading() as data:
+        assert data["clients"] == {"c": {"client_id": "c"}}  # own write: at once
+    assert db.log == []
+
+
+@pytest.mark.parametrize("raw, expected", [("", 0.5), ("0", 0.0), ("1500", 1.5)])
+def test_recheck_window_comes_from_the_environment(monkeypatch, raw, expected):
+    from nuvel_mcp import cli
+
+    monkeypatch.setenv("NUVEL_MCP_OAUTH_RECHECK_MS", raw)
+    assert cli._oauth_recheck_s() == expected
+
+
+@pytest.mark.parametrize("raw", ["-1", "5001", "half"])
+def test_recheck_window_out_of_range_stops_the_server(monkeypatch, raw):
+    from nuvel_mcp import cli
+
+    monkeypatch.setenv("NUVEL_MCP_OAUTH_RECHECK_MS", raw)
+    with pytest.raises(SystemExit):
+        cli._oauth_recheck_s()
+
+
+def _raw_connections(server, n, first_bytes):
+    import socket
+    socks = []
+    for _ in range(n):
+        sock = socket.create_connection(server.server_address[:2], timeout=TIMEOUT)
+        if first_bytes:
+            sock.sendall(first_bytes)
+        socks.append(sock)
+    return socks
+
+
+def _wait_until(predicate):
+    deadline = time.monotonic() + TIMEOUT
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return predicate()
+
+
+@pytest.fixture
+def capped(tmp_path, monkeypatch):
+    """A server behind a trusted proxy (no per-IP cap before headers) with
+    room for four connections."""
+    isolate_env(monkeypatch, tmp_path)
+    server, thread = start(make_hub(tmp_path / "hub"), no_auth=True,
+                           max_connections=4, trust_forwarded_for=True,
+                           header_deadline=30.0, request_deadline=30.0)
+    server.slots.min_idle = 0.2
+    yield server
+    server.stop()
+    thread.join(TIMEOUT)
+
+
+def _ping(server):
+    conn = http.client.HTTPConnection(*server.server_address[:2], timeout=TIMEOUT)
+    try:
+        message = modern("tools/list")
+        conn.request("POST", "/mcp", json.dumps(message),
+                     {**headers_for(message), "X-Forwarded-For": "203.0.113.9"})
+        return conn.getresponse().status
+    except ConnectionError:
+        return "refused"
+    finally:
+        conn.close()
+
+
+def test_idle_connections_give_way_to_a_new_caller(capped):
+    idle = _raw_connections(capped, 4, b"POST /mcp HT")  # slowloris
+    try:
+        assert _wait_until(lambda: capped.slots.free == 0)
+        time.sleep(0.3)  # past min_idle
+        assert [_ping(capped) for _ in range(3)] == [200, 200, 200]
+        closed = 0
+        for sock in idle:
+            sock.settimeout(0.5)
+            try:
+                closed += sock.recv(1) == b""
+            except (TimeoutError, OSError):
+                pass
+        assert closed >= 1  # an idle one was shut down to make room
+    finally:
+        for sock in idle:
+            sock.close()
+
+
+def test_busy_connections_are_never_evicted(capped):
+    # Headers in, body not: each of these is a request being served.
+    head = (b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 100\r\n\r\n")
+    busy = _raw_connections(capped, 4, head)
+    try:
+        assert _wait_until(lambda: capped.slots.free == 0)
+        time.sleep(0.3)
+        assert _ping(capped) in (503, "refused")
+    finally:
+        for sock in busy:
+            sock.close()
+    assert _wait_until(lambda: capped.slots.free == 4)
+    assert _ping(capped) == 200
+
+
+def test_a_just_opened_connection_is_not_evicted(capped):
+    capped.slots.min_idle = 60.0
+    idle = _raw_connections(capped, 4, b"")
+    try:
+        assert _wait_until(lambda: capped.slots.free == 0)
+        assert _ping(capped) in (503, "refused")
+    finally:
+        for sock in idle:
+            sock.close()

@@ -15,9 +15,11 @@ stores; these only map them onto the tables of ``migrations/0001_initial.sql``.
 
 from __future__ import annotations
 
+import math
 import contextlib
 import copy
 import threading
+import time
 from datetime import datetime, timezone
 
 from nuvel_mcp import traces
@@ -251,11 +253,13 @@ class PostgresOAuthStore:
 
     The provider works on a dict of tables, as with the file store:
 
-    - ``reading()`` costs one round trip (the counter); the in-process snapshot
-      is reused while it is unchanged, so a write from another process or
-      machine (a CLI ``client create``, another replica) is seen on the next
-      request. A stale snapshot is reloaded in one REPEATABLE READ transaction,
-      so it is consistent across the five tables.
+    - ``reading()`` costs at most one round trip (the counter); the in-process
+      snapshot is reused while it is unchanged, and the counter itself is
+      trusted for ``recheck_s`` after it was last read (0 reads it every
+      time). A write from this process is seen at once; one from another
+      process or machine (a CLI ``client revoke``, another replica) within
+      ``recheck_s``. A stale snapshot is reloaded in one REPEATABLE READ
+      transaction, so it is consistent across the five tables.
     - ``transaction()`` locks the counter row ``FOR UPDATE`` (writers queue
       across replicas), yields a copy, then writes only the rows that changed,
       bumps the counter and commits. An exception rolls it all back.
@@ -264,14 +268,16 @@ class PostgresOAuthStore:
     fails closed exactly as with an unreadable file.
     """
 
-    def __init__(self, db: Database):
+    def __init__(self, db: Database, recheck_s: float = 0.5):
         self.db = db
+        self.recheck_s = recheck_s
         self.path = db.describe()  # shown where the file store shows its path
         self._state = db.table("oauth_state")
         self._lock = threading.RLock()
         # (data, version) as ONE attribute: a reader takes it in a single load,
         # so it can never pair one version's data with another's counter.
         self._cached: tuple[dict, int] | None = None
+        self._checked_at = -math.inf  # monotonic time the counter last matched
 
     def _load(self, conn) -> dict:
         data: dict = {"version": 1}
@@ -299,27 +305,36 @@ class PostgresOAuthStore:
             ) from None
 
     def _snapshot(self) -> dict:
-        # The common case is one round trip: the counter, unchanged. Only a
-        # reload needs the REPEATABLE READ transaction (consistent tables).
+        # Within recheck_s of the last check: no round trip at all. Then the
+        # common case is one: the counter, unchanged. Only a reload needs the
+        # REPEATABLE READ transaction (consistent tables).
+        cached = self._cached
+        if cached is not None and time.monotonic() - self._checked_at < self.recheck_s:
+            return cached[0]
         with self._errors(), self.db.connection() as conn:
+            checked = time.monotonic()
             version = self._counter(conn)
             cached = self._cached
             if cached is not None and cached[1] == version:
+                self._checked_at = max(self._checked_at, checked)
                 return cached[0]
         with self._errors(), self.db.connection() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            checked = time.monotonic()
             version = self._counter(conn)
             data = self._load(conn)
-        self._remember(data, version)
+        self._remember(data, version, checked)
         return data
 
-    def _remember(self, data: dict, version: int) -> None:
+    def _remember(self, data: dict, version: int, checked: float) -> None:
         # Only ever move the cache forward: a slow reader or writer finishing
-        # late must not replace a newer snapshot with an older one.
+        # late must not replace a newer snapshot with an older one. ``checked``
+        # is when ``version`` was read, so the recheck window never outlasts it.
         with self._lock:
             cached = self._cached
             if cached is None or version >= cached[1]:
                 self._cached = (data, version)
+                self._checked_at = max(self._checked_at, checked)
 
     @contextlib.contextmanager
     def reading(self):
@@ -331,6 +346,7 @@ class PostgresOAuthStore:
         """Yield a mutable copy; only changed rows are written, and only if the
         block succeeds."""
         with self._lock, self._errors(), self.db.connection() as conn:
+            checked = time.monotonic()
             version = self._counter(conn, lock=True)
             cached = self._cached
             if cached is not None and cached[1] == version:
@@ -345,7 +361,7 @@ class PostgresOAuthStore:
                     "RETURNING version").fetchone()[0]
             # The commit happens when the connection block exits.
             committed = (data, version)
-        self._remember(*committed)
+        self._remember(*committed, checked)
 
     def _write_changes(self, conn, base: dict, data: dict) -> bool:
         changed = False

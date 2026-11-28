@@ -22,18 +22,27 @@ Before is the code as of `53de066` with only the first fix (`TCP_NODELAY`)
 applied, since without it every keep-alive request took about 44 ms and that
 would have hidden everything else; after adds the other fixes. 15 s per level.
 
-| workers | before req/s | before p95 | before errors | after req/s | after p95 | after p99 | after errors |
-|--:|--:|--:|--:|--:|--:|--:|--:|
-| 1   | 446 | 3.8 ms   | 0   | 517 | 3.1 ms | 4.1 ms | 0 |
-| 4   | 161 | 186 ms   | 0   | 363 | 21 ms  | 47 ms  | 0 |
-| 16  | 175 | 607 ms   | 0   | 393 | 79 ms  | 160 ms | 0 |
-| 64  | 204 | 1150 ms  | 70 resets  | 381 | 278 ms | 332 ms | 0 |
-| 120 | 209 | 1760 ms  | 138 resets | 397 | 503 ms | 618 ms | 0 |
+| workers | before req/s | before p95 | before errors | after req/s | after p50 | after p95 | after p99 | after errors |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1   | 446 | 3.8 ms   | 0          | 667 | 1.2 ms | 3.0 ms   | 4.3 ms   | 0 |
+| 16  | 175 | 607 ms   | 0          | 664 | 14 ms  | 75 ms    | 181 ms   | 0 |
+| 64  | 204 | 1150 ms  | 70 resets  | 679 | 45 ms  | 362 ms   | 609 ms   | 0 |
+| 120 | 209 | 1760 ms  | 138 resets | 624 | 61 ms  | 996 ms   | 1550 ms  | 0 |
 
-A 60 s soak at 64 workers: 21,858 requests, no errors, memory 93 → 106 MB during
-the run and back to 96 MB after, threads back to 11, every request in the usage log.
-The ceiling now is one Python process on one core (the server sits at ~100% CPU
-from 16 workers): more throughput means more processes or replicas.
+The token-check cache (fix 6) on its own, back to back at 120 workers:
+`NUVEL_MCP_OAUTH_RECHECK_MS=0` gave 343 req/s, p50 340 ms, p95 611 ms; the
+default 500 gave 548 req/s, p50 66 ms, p95 1.14 s. Median and throughput are
+much better and the tail is wider: the per-request database round trip had
+been taking one of the pool's 10 connections, which kept at most 10 requests
+running Python at once; without it all 120 threads share one core and the
+GIL schedules them less fairly. Capping concurrent requests at 8 or 2 narrowed
+the tail (p95 0.70 s, 0.51 s) but tripled the median, so it isn't done. At
+these levels the load is past one process's capacity anyway: the answer is more
+processes or replicas.
+
+A 60 s soak at 64 workers (before fix 6): 21,858 requests, no errors, memory
+93 → 106 MB during the run and back to 96 MB after, threads back to 11, every
+request in the usage log. The server sits at ~100% CPU from 16 workers.
 
 ## What it found
 
@@ -52,16 +61,21 @@ from 16 workers): more throughput means more processes or replicas.
 5. **`tools/call` with non-object `arguments` was an internal error.** Fixed:
    `-32602`.
 
-Not fixed here (decisions):
-
-- **Idle connections can hold every slot when behind a proxy.** With
-  `NUVEL_MCP_TRUST_FORWARDED_FOR=1` the per-IP cap can't apply before a request's
-  headers arrive, so 200 connections that send nothing fill `NUVEL_MCP_MAX_CONNECTIONS`
-  and normal requests get 503 until the 5 s header deadline frees them. A proxy
-  that buffers whole requests (most do) never forwards such connections.
-- **A token check still costs one Postgres round trip,** so revocation is seen at
-  once on every replica. Caching the counter for a fraction of a second would
-  remove most of it, at the price of that delay.
+6. **A token check still cost one Postgres round trip.** Fixed: the counter is
+   trusted for 500 ms after it was read (`NUVEL_MCP_OAUTH_RECHECK_MS`; 0 reads
+   it every time), so a revocation by another process or replica takes up to
+   that long to apply; this process's own changes apply at once.
+7. **Idle connections could hold every slot behind a proxy.** With
+   `NUVEL_MCP_TRUST_FORWARDED_FOR=1` the per-IP cap can't apply before a
+   request's headers arrive, so 200 connections that sent half a request line
+   filled `NUVEL_MCP_MAX_CONNECTIONS` and normal requests got 503 until the 5 s
+   header deadline. Fixed: when the cap is full, the connection that has waited
+   longest for a request (1 s or more) is closed to admit the new one; a
+   request being served (an SSE stream included) is never closed. Rerun: 503
+   for the first half second, then every normal request 200 within 6 ms while
+   the 200 idle connections were still open. A client opening more than
+   `NUVEL_MCP_MAX_CONNECTIONS` new connections a second can still fill the cap:
+   that is the proxy's rate limit to enforce.
 
 Also checked, with nothing to fix: every tool and every skill over HTTP (233 files
 read back to their digests, `skills/get` equal to `skills/list`, every skill first
