@@ -63,7 +63,7 @@ def seed(schema):
         _ev("nvcl_b", tool="get_skill", outcome="tool_error", ms=50, app=cursor, country="ES"),
         _ev("nvcl_b", "tools/list", app=cursor, country="ES"),
         _ev(None, "tools/list"),
-        _ev("nvcl_old", tool="list_themes", ago=timedelta(days=10)),  # outside 7 days
+        _ev("nvcl_old", tool="skill_health", ago=timedelta(days=10)),  # outside 7 days
     ])
     traces = PostgresTraceStore(db)
     started = (NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -120,8 +120,9 @@ def test_report_json(db_env, capsys):
     assert runs["brief"]["runs"] == 1
 
     never = set(report["tools_never_called"])
-    assert never == (HUB_TOOLS | FEEDBACK_TOOLS) - {"search_skills", "get_skill"}
-    assert "list_themes" in never  # only called before the window
+    # Calls by retired names count for the tools that replaced them.
+    assert never == (HUB_TOOLS | FEEDBACK_TOOLS) - {"find_skills", "read_skill"}
+    assert "skill_health" in never  # only called before the window
 
     (recipe,) = report["recipes"]
     assert (recipe["category"], recipe["recipes"], recipe["installs"], recipe["signals"]) == (

@@ -117,15 +117,11 @@ def names(results):
 def test_tools_list_has_full_tool_set(server):
     resp = server.dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = {t["name"]: t for t in resp["result"]["tools"]}
-    assert set(tools) == {
-        "search_skills", "list_skills", "list_themes", "browse_skills", "audit_hub",
-        "get_skill", "install_skill", "propose_improvement",
-        "fence_value", "record_feedback", "check_skill_health", "record_run_trace",
-        "record_ui_event", "record_recipe_signal", "share_recipe",
-    }
+    assert set(tools) == {"find_skills", "read_skill", "browse_skills", "install_skill",
+                          "record", "skill_health", "suggest_fix"}
     assert "confirm=true" in tools["install_skill"]["description"]
-    assert tools["propose_improvement"]["inputSchema"]["required"] == [
-        "skill_name", "issue", "suggested_fix",
+    assert tools["suggest_fix"]["inputSchema"]["required"] == [
+        "skill_name", "outcome", "severity", "what_went_wrong",
     ]
 
 

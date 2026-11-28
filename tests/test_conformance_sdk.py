@@ -48,7 +48,9 @@ async def _exercise(target, mode: str) -> dict:
         tools = await client.list_tools()
         resources = await client.list_resources()
         read = await client.read_resource("skill://hr/onboarding/SKILL.md")
-        call = await client.call_tool("search_skills", {"query": "rollback"})
+        call = await client.call_tool("find_skills", {"query": "rollback"})
+        # The SDK checks structuredContent against each tool's outputSchema.
+        read_tool = await client.call_tool("read_skill", {"name": "rollback"})
         return {
             "version": client.protocol_version,
             "server": client.server_info.name if client.server_info else None,
@@ -56,7 +58,8 @@ async def _exercise(target, mode: str) -> dict:
             "resources": sorted(str(r.uri) for r in resources.resources),
             "read": read.contents[0].text,
             "call_error": call.is_error,
-            "found": json.loads(call.content[0].text)["results"][0]["name"],
+            "found": json.loads(call.content[0].text)["skills"][0]["name"],
+            "read_tool": read_tool.structured_content["name"],
         }
 
 
@@ -67,10 +70,12 @@ def _check(seen: dict, mode: str) -> None:
     # learns the server's name; auto and legacy do.
     if mode != "2026-07-28":
         assert seen["server"] == "nuvel-skills"
-    assert "search_skills" in seen["tools"]
+    assert {"find_skills", "read_skill", "record", "skill_health"} <= set(seen["tools"])
+    assert "search_skills" not in seen["tools"]  # retired: callable, not listed
     assert "skill://hr/onboarding/SKILL.md" in seen["resources"]
     assert "onboarding" in seen["read"].lower()
     assert seen["call_error"] is False and seen["found"] == "rollback"
+    assert seen["read_tool"] == "rollback"
 
 
 @pytest.mark.parametrize("mode", MODES)

@@ -56,7 +56,7 @@ from importlib import metadata, resources
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
-from nuvel_mcp import feedback, masking, recipes, tool_meta, traces, ui_events
+from nuvel_mcp import feedback, masking, recipes, tool_defs, tool_meta, traces, ui_events
 from nuvel_mcp import usage as usage_mod
 from nuvel_mcp.auth import current_principal
 from nuvel_mcp.extensions import apps as apps_ext
@@ -156,25 +156,15 @@ def log(*args) -> None:
     print(*args, file=sys.stderr, flush=True)
 
 
-HUB_TOOLS = frozenset({
-    "search_skills", "list_skills", "list_themes", "get_skill", "install_skill", "fence_value",
-    "browse_skills", "audit_hub",
-})
-FEEDBACK_TOOLS = frozenset({
-    "record_feedback", "check_skill_health", "propose_improvement", "record_run_trace",
-    "record_ui_event", "record_recipe_signal", "share_recipe",
-})
+HUB_TOOLS = frozenset({"find_skills", "read_skill", "browse_skills", "install_skill"})
+FEEDBACK_TOOLS = frozenset({"record", "skill_health", "suggest_fix"})
 # Tools the HTTP transport exposes when no explicit allow-list (--tools) is
-# given: the hub read tools, run traces and UI events and their health
-# summary, and the two recipe tools (closed-schema signals and server-masked recipes).
-# Off unless named: record_feedback / propose_improvement (free-text input) and
-# install_skill (writes to the server's filesystem).
-HTTP_DEFAULT_TOOLS = frozenset({
-    "search_skills", "list_skills", "list_themes", "get_skill", "fence_value", "browse_skills",
-    "audit_hub",
-    "record_run_trace", "record_ui_event", "check_skill_health", "record_recipe_signal",
-    "share_recipe",
-})
+# given: the hub read tools, record (content-free documents; recipes are
+# masked server-side) and skill_health. Off unless named: suggest_fix (free
+# text) and install_skill (writes to the server's filesystem).
+HTTP_DEFAULT_TOOLS = frozenset({"find_skills", "read_skill", "browse_skills", "record",
+                                "skill_health"})
+RETIRED_TOOLS = tool_defs.RETIRED_TOOLS
 _SEMVER = re.compile(r"\d+\.\d+\.\d+")
 # Tools that run as a task (io.modelcontextprotocol/tasks) for a client that
 # declared the extension; any other client gets their result directly.
@@ -188,9 +178,11 @@ MAX_SKILL_CHARS = 60_000
 class ToolInputError(Exception):
     """A tool rejected its input; surfaced as a ``rejected`` tool result."""
 
-    def __init__(self, errors: list[str]):
+    def __init__(self, errors: list[str], extra: dict | None = None):
         super().__init__("; ".join(errors))
         self.errors = list(errors)
+        # More for the caller, never its input (e.g. the schema it missed).
+        self.extra = dict(extra or {})
 
 
 def _parse_skill_uri(uri: str) -> tuple[str, str]:
@@ -279,35 +271,6 @@ def _optional_str_arg(args, key):
     if not isinstance(value, str):
         raise McpError(INVALID_PARAMS, f"Argument '{key}' must be a string")
     return value.strip() or None
-
-
-_REMOTE_DESCRIPTIONS = {
-    "check_skill_health": (
-        "Check a skill's run record before relying on it: outcome counts for the "
-        "last 30 days, errors by step and error class, and the total, from the "
-        "run traces recorded for your tenant. 'plugin' is required."
-    ),
-    "get_skill": (
-        "Get the full SKILL.md content, frontmatter metadata and version for a "
-        "skill by name or 'theme/name'. Pass 'section' to read a single '## ' "
-        "section instead of the whole file. 'metadata.template_variables' lists "
-        "any {{ placeholders }} the skill expects you to fill. Over 60,000 "
-        "characters, 'truncated' is true and 'sections' lists the headings to read "
-        "the rest by."
-    ),
-}
-
-
-def _remote_definition(tool: dict) -> dict:
-    """``tool`` as listed in remote mode (nothing from the feedback store)."""
-    name = tool["name"]
-    if name not in _REMOTE_DESCRIPTIONS:
-        return tool
-    tool = {**tool, "description": _REMOTE_DESCRIPTIONS[name]}
-    if name == "check_skill_health":
-        schema = tool["inputSchema"]
-        tool["inputSchema"] = {**schema, "required": [*schema["required"], "plugin"]}
-    return tool
 
 
 def _required_str_arg(args, key):
@@ -584,8 +547,10 @@ class SkillsMCPServer:
         # ip -> two-letter country or None (nuvel_mcp.geoip), set by the CLI
         # when a GeoIP table is configured. Used by the HTTP transport only.
         self.country_lookup = None
-        # Optional allow-list narrowing which tools are listed and callable.
-        self._allowed_tools = tools
+        # Optional allow-list narrowing which tools are listed and callable
+        # (a retired name stands for the tool that replaced it).
+        self._allowed_tools = (None if tools is None
+                               else frozenset(RETIRED_TOOLS.get(n, n) for n in tools))
         self.trace_store = trace_store
         self.recipe_store = recipe_store
         self.task_store = task_store
@@ -662,7 +627,14 @@ class SkillsMCPServer:
         self.subscriptions = subscriptions.Broker(
             self._list_fingerprint, self._resource_fingerprint,
             subscriptions.interval_from_env(), task_probe=self.tasks.get)
+        self._retired_seen: set[str] = set()
         self._tools = {
+            "find_skills": self.tool_find_skills,
+            "read_skill": self.tool_get_skill,
+            "record": self.tool_record,
+            "skill_health": self.tool_check_skill_health,
+            "suggest_fix": self.tool_suggest_fix,
+            # Retired names (RETIRED_TOOLS): callable, never listed.
             "search_skills": self.tool_search_skills,
             "browse_skills": self.tool_browse_skills,
             "audit_hub": self.tool_audit_hub,
@@ -841,6 +813,8 @@ class SkillsMCPServer:
             self._allowed_tools = HTTP_DEFAULT_TOOLS
 
     def _tool_enabled(self, name: str) -> bool:
+        # A retired name is on exactly when the tool that replaced it is.
+        name = RETIRED_TOOLS.get(name, name)
         if self.loader is None and name in HUB_TOOLS:
             return False
         return self._allowed_tools is None or name in self._allowed_tools
@@ -856,6 +830,13 @@ class SkillsMCPServer:
         uri = params.get("uri")
         if not uri:
             raise McpError(INVALID_PARAMS, "Missing required param 'uri'")
+        schema_id = tool_defs.schema_id_for_uri(uri) if isinstance(uri, str) else None
+        if schema_id is not None:
+            # schema://nuvel/<name>/<version>: a format record accepts.
+            return {"contents": [{
+                "uri": uri, "mimeType": "application/schema+json",
+                "text": json.dumps(tool_defs.document_schema(schema_id), ensure_ascii=False),
+            }]}
         if self.loader is not None and isinstance(uri, str) and uri.startswith(apps_ext.SCHEME):
             return self.apps.read(uri)
         segments = skills_ext.parse_uri(uri)
@@ -887,498 +868,14 @@ class SkillsMCPServer:
         }
 
     def handle_tools_list(self, params):
-        tools = self._all_tool_definitions()["tools"]
-        if self.health_runs_only:
-            tools = [_remote_definition(t) for t in tools]
-        enabled = [tool_meta.with_meta(t) for t in tools if self._tool_enabled(t["name"])]
-        return {"tools": sorted(enabled, key=lambda t: t["name"])}
-
-    def _all_tool_definitions(self):
-        return {
-            "tools": [
-                {
-                    "name": "search_skills",
-                    "description": (
-                        "Find skills relevant to a task. Use this first when you need a "
-                        "skill but don't know its exact name. Multi-word queries are "
-                        "AND-matched (every word must appear) against skill name, "
-                        "description, theme and author; '-', '_', '.' and '/' count as "
-                        "spaces, so 'installer transaction' finds "
-                        "'installer-transaction-design'. Set include_body=true to also "
-                        "search the full SKILL.md text when a metadata search comes back "
-                        "empty. Results are ranked best-first; follow up with get_skill."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "One or more words, e.g. 'bug triage' or 'payroll'.",
-                            },
-                            "theme": {
-                                "type": "string",
-                                "description": "Only search this theme (see list_themes).",
-                            },
-                            "limit": {
-                                "type": "integer",
-                                "description": "Max results (default 10, max 50).",
-                                "default": 10,
-                                "minimum": 1,
-                                "maximum": 50,
-                            },
-                            "include_body": {
-                                "type": "boolean",
-                                "description": "Also search SKILL.md bodies (slower). Default false.",
-                                "default": False,
-                            },
-                        },
-                        "required": ["query"],
-                    },
-                },
-                {
-                    "name": "list_skills",
-                    "description": (
-                        "Browse the skills catalog page by page, optionally within one "
-                        "theme. Use this to see what exists when you have no specific "
-                        "query; use search_skills when you do. Returns 'total' so you "
-                        "can page with limit/offset."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "theme": {
-                                "type": "string",
-                                "description": "Only list this theme (see list_themes). Unknown themes return no items.",
-                            },
-                            "limit": {
-                                "type": "integer",
-                                "description": "Page size (default 50, max 200).",
-                                "default": 50,
-                                "minimum": 1,
-                                "maximum": 200,
-                            },
-                            "offset": {
-                                "type": "integer",
-                                "description": "Number of items to skip (default 0).",
-                                "default": 0,
-                                "minimum": 0,
-                            },
-                        },
-                    },
-                },
-                {
-                    "name": "audit_hub",
-                    "description": (
-                        "Check every skill in the hub against the MCP Skills extension's "
-                        "rules (frontmatter, name, description, file limits) and report "
-                        "which ones it publishes and, for the rest, why not. Use it to find "
-                        "skills that skills/list leaves out. It reads every file, so on a "
-                        "large hub it may run as a task (io.modelcontextprotocol/tasks)."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "theme": {
-                                "type": "string",
-                                "description": "Only this theme (see list_themes).",
-                            },
-                        },
-                    },
-                },
-                {
-                    "name": "browse_skills",
-                    "description": (
-                        "Open the skill browser: an interactive view where the user can "
-                        "search the hub and read skills. Use it when the user wants to look "
-                        "through the available skills themselves. Without an MCP Apps host "
-                        "it returns the same matches as data (up to 50), like search_skills "
-                        "with a query or list_skills without one."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Words to search for; omit to list every skill.",
-                            },
-                            "theme": {
-                                "type": "string",
-                                "description": "Only this theme (see list_themes).",
-                            },
-                        },
-                    },
-                    "_meta": apps_ext.tool_meta(apps_ext.SKILL_BROWSER),
-                },
-                {
-                    "name": "list_themes",
-                    "description": (
-                        "List the catalog's themes (e.g. 'hr', 'sales', "
-                        "'software-development') with how many skills each has and "
-                        "their names. Use this to orient yourself or to pick a 'theme' "
-                        "filter for search_skills / list_skills."
-                    ),
-                    "inputSchema": {"type": "object", "properties": {}},
-                },
-                {
-                    "name": "get_skill",
-                    "description": (
-                        "Get the full SKILL.md content, frontmatter metadata and version "
-                        "for a skill by name or 'theme/name'. Use this to read and "
-                        "follow a skill you found via search_skills or list_skills. "
-                        "Pass 'section' to read a single '## ' section instead of the "
-                        "whole file. The response also carries 'health' (the "
-                        "check_skill_health report) and 'metadata.template_variables' "
-                        "(any {{ placeholders }} the skill expects you to fill). Over "
-                        "60,000 characters, 'truncated' is true and 'sections' lists the "
-                        "headings to read the rest by."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "name": {
-                                "type": "string",
-                                "description": "Skill name (e.g. 'bug-triage') or 'theme/name'.",
-                            },
-                            "section": {
-                                "type": "string",
-                                "description": (
-                                    "Optional section heading to read instead of the whole "
-                                    "SKILL.md (e.g. 'Step-by-step instructions'). Returns "
-                                    "only that subsection."
-                                ),
-                            },
-                        },
-                        "required": ["name"],
-                    },
-                },
-                {
-                    "name": "install_skill",
-                    "description": (
-                        "Install a skill (SKILL.md plus its supporting files) into a local "
-                        "skills directory so your harness loads it natively. PLAN FIRST: "
-                        "by default (confirm=false) this is read-only and only reports "
-                        "the destination, file count and action ('install', 'update' or "
-                        "'noop') — nothing is written. Show that plan to the user, then "
-                        "call again with confirm=true to actually install. An existing "
-                        "copy is backed up to '<dest>.backup' before being replaced; "
-                        "symlinked targets are refused."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "name": {
-                                "type": "string",
-                                "description": "Skill name (e.g. 'bug-triage') or 'theme/name'.",
-                            },
-                            "target_dir": {
-                                "type": "string",
-                                "description": (
-                                    "Skills directory to install into; the skill lands in "
-                                    "<target_dir>/<name>/. Defaults to "
-                                    "$NUVEL_SKILLS_INSTALL_DIR, then ~/.claude/skills."
-                                ),
-                            },
-                            "confirm": {
-                                "type": "boolean",
-                                "description": "false (default) = plan only; true = write files.",
-                                "default": False,
-                            },
-                        },
-                        "required": ["name"],
-                    },
-                },
-                {
-                    "name": "fence_value",
-                    "description": (
-                        "Wrap a value in provenance-fencing markers so a "
-                        "machine-discovered or user-supplied fact can't be mistaken "
-                        "for an instruction."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "value": {
-                                "type": "string",
-                                "description": "The value to fence.",
-                            },
-                            "source": {
-                                "type": "string",
-                                "description": (
-                                    "Where the value came from "
-                                    "(e.g. 'machine-discovered', 'user-supplied')."
-                                ),
-                                "default": "machine-discovered",
-                            },
-                        },
-                        "required": ["value"],
-                    },
-                },
-                {
-                    "name": "propose_improvement",
-                    "description": (
-                        "Propose an improvement to a skill after using it and finding "
-                        "it drifted (outdated tooling, missing edge cases, wrong "
-                        "assumptions). The proposal is filed as a GitHub issue, sent to "
-                        "the configured feedback relay, or saved to the local feedback "
-                        "store (where check_skill_health reports it); the 'delivery' "
-                        "field says which, and 'feedback_id' identifies it. To report "
-                        "how a run went without proposing a change, use record_feedback."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "skill_name": {
-                                "type": "string",
-                                "description": "Name of the skill being improved (e.g. 'bug-triage') or 'theme/name'.",
-                            },
-                            "current_version": {
-                                "type": "string",
-                                "description": "Optional. Version you used; read from the SKILL.md frontmatter when omitted.",
-                            },
-                            "issue": {
-                                "type": "string",
-                                "description": "What went wrong or what changed.",
-                            },
-                            "suggested_fix": {
-                                "type": "string",
-                                "description": "Proposed correction or addition.",
-                            },
-                            "harness": {
-                                "type": "string",
-                                "description": "Agent/harness you're running (e.g. 'claude-code', 'cursor', 'hermes').",
-                            },
-                        },
-                        "required": ["skill_name", "issue", "suggested_fix"],
-                    },
-                },
-                {
-                    "name": "record_feedback",
-                    "description": (
-                        "Record how it went after you used a skill: the outcome, how "
-                        "severe any problem was, which section, what worked and what "
-                        "didn't. Saved to the local feedback store and counted by "
-                        "check_skill_health. Use propose_improvement instead when you "
-                        "have a concrete fix to suggest."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "skill_name": {
-                                "type": "string",
-                                "description": "Skill name (e.g. 'bug-triage') or 'theme/name'.",
-                            },
-                            "skill_version": {
-                                "type": "string",
-                                "description": "Version from the SKILL.md frontmatter (or 'unknown').",
-                            },
-                            "outcome": {
-                                "type": "string",
-                                "enum": ["success", "partial", "failure", "blocked"],
-                                "description": "How well the skill worked: success (completed task), partial (needed tweaks), failure (wrong), blocked (couldn't proceed).",
-                            },
-                            "severity": {
-                                "type": "string",
-                                "enum": ["blocking", "misleading", "minor"],
-                                "description": "Impact: blocking (can't use skill), misleading (wrong info), minor (cosmetic).",
-                            },
-                            "section": {
-                                "type": "string",
-                                "description": "Which ## heading(s) the feedback applies to, comma-separated.",
-                            },
-                            "what_worked": {
-                                "type": "string",
-                                "description": "What the skill got right (optional).",
-                            },
-                            "what_didnt": {
-                                "type": "string",
-                                "description": "What went wrong — missing steps, outdated commands, wrong assumptions.",
-                            },
-                            "proposed_patch": {
-                                "type": "string",
-                                "description": "Suggested fix or replacement text (optional).",
-                            },
-                            "harness": {
-                                "type": "string",
-                                "description": "Agent/harness you're running (e.g. 'hermes', 'claude-code'). Defaults to 'unknown'.",
-                            },
-                            "user_corrected": {
-                                "type": "boolean",
-                                "description": "Whether the user had to manually correct the skill's output.",
-                            },
-                            "attribution": {
-                                "type": "string",
-                                "description": "Who or what triggered the feedback (optional).",
-                            },
-                            "correlation_id": {
-                                "type": "string",
-                                "description": "External correlation id linking this feedback to a run/task (optional).",
-                            },
-                        },
-                        "required": ["skill_name", "skill_version", "outcome", "severity", "what_didnt"],
-                    },
-                },
-                {
-                    "name": "check_skill_health",
-                    "description": (
-                        "Check a skill's track record before relying on it. Reads the "
-                        "local feedback store: outcome counts for the last 30 days, "
-                        "trend, sections flagged as blocking or misleading, improvement "
-                        "proposals still queued, and a recommendation ('ok', "
-                        "'review_before_use' or 'use_cautiously'). get_skill embeds the "
-                        "same report as 'health'. With 'plugin', the report also "
-                        "carries a 'runs' block built from recorded run traces: "
-                        "outcome counts for the last 30 days, errors by step and "
-                        "error class, and the total. When 'skill_name' is a UI "
-                        "surface ('dashboard') and 'plugin' is given, it also "
-                        "carries a 'ui' block from recorded UI events: page "
-                        "visits in the last 30 days and the summed event counts."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "skill_name": {
-                                "type": "string",
-                                "description": "Skill name (e.g. 'bug-triage') or 'theme/name'.",
-                            },
-                            "plugin": {
-                                "type": "string",
-                                "description": (
-                                    "Plugin the skill ships in (e.g. 'chief-of-staff'). "
-                                    "Adds the 'runs' block from recorded run traces."
-                                ),
-                            },
-                        },
-                        "required": ["skill_name"],
-                    },
-                },
-                {
-                    "name": "record_run_trace",
-                    "description": (
-                        "Record one skill run as a content-free nuvel.skill_run/1 "
-                        "trace, once per run, when the skill tells you to. Every "
-                        "field is an enum, a UUID, a version, a timestamp, a count "
-                        "or a short lowercase identifier. Step ids, count keys and "
-                        "error steps come only from the skill's published step "
-                        "catalog (step ids start with '<skill name>.'); never "
-                        "invent them. Never put names, subjects, addresses, "
-                        "message text or any other user content in a trace. "
-                        "'safety' must contain both injection_suspected and "
-                        "forbidden_tool_requested, or be omitted. Do not send "
-                        "'tenant' (the server sets it). A rejected trace returns "
-                        "the failing field paths only. Re-sending the same run_id "
-                        "returns 'duplicate'."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {"trace": self._trace_input_schema()},
-                        "required": ["trace"],
-                    },
-                },
-                {
-                    "name": "record_ui_event",
-                    "description": (
-                        "Record one page visit on a plugin surface (the "
-                        "dashboard) or one of this server's views (the skill "
-                        "browser) as a content-free nuvel.ui_event/1 or /2 event, "
-                        "once per visit, when the page tells you to. Every field "
-                        "is an enum, a UUID, a version, a timestamp, a count or "
-                        "a short lowercase identifier. 'events' maps event ids "
-                        "from the plugin's published event catalog (never "
-                        "invented, never built from page content) to counts. "
-                        "Never put names, subjects, addresses, message text or "
-                        "any other user content in an event. Do not send "
-                        "'tenant' (the server sets it). A rejected event returns "
-                        "the failing field paths only. Re-sending the same "
-                        "run_id returns 'duplicate'."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "event": {
-                                "description": "One nuvel.ui_event page visit object, "
-                                               "version 1 or 2.",
-                                "oneOf": [self._doc_input_schema(resource, name)
-                                          for name, resource in ui_events.SCHEMAS.items()],
-                            }
-                        },
-                        "required": ["event"],
-                    },
-                },
-                {
-                    "name": "record_recipe_signal",
-                    "description": (
-                        "Record one content-free nuvel.recipe_signal/2 weekly snapshot "
-                        "(status plus the uses, successes, corrections and "
-                        "days_used counters) per recipe that changed since the "
-                        "last weekly review, when the weekly review tells you "
-                        "to. Every field "
-                        "is an enum, a UUID, a version, a timestamp, a count or a "
-                        "short lowercase identifier; never put names, subjects, "
-                        "addresses, message text or any other user content in a "
-                        "signal. Do not send 'tenant' (the server sets it). A "
-                        "rejected signal returns the failing field paths only. "
-                        "Re-sending the same signal_id returns 'duplicate'."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "signal": self._doc_input_schema(
-                                recipes.SIGNAL_RESOURCE, "One nuvel.recipe_signal/2 snapshot object."
-                            )
-                        },
-                        "required": ["signal"],
-                    },
-                },
-                {
-                    "name": "share_recipe",
-                    "description": (
-                        "Share one nuvel.recipe/3 recipe, when the plugin's sharing "
-                        "procedure tells you to. A recipe is structure, always: a "
-                        "category, steps (an action from the catalogue, a tool kind "
-                        "and placeholder slots, nothing else) and usage stats "
-                        "(uses, successes, corrections, days_used). Free text is "
-                        "optional and goes only in 'text', only when the user turned "
-                        "text sharing on: its language plus short notes (title, "
-                        "when_to_use, step_notes with one note per step, pitfalls) "
-                        "and a narrative, the original wording of what was asked and "
-                        "how it was solved. In every free-text field write a {type} "
-                        "placeholder (for example {person}, {company}, {amount}, "
-                        "{date}, {email}) instead of names, companies, products, "
-                        "places, amounts, dates, contacts (emails, phone numbers), "
-                        "URLs or file names. All free text is masked server-side "
-                        "before anything is stored: every word that is not a common "
-                        "word of the text's language becomes {?}, and a field that "
-                        "is mostly masked is dropped. A recipe without 'text' is "
-                        "stored as structure only. The reply gives the masked and "
-                        "word counts and the dropped field paths; a schema error "
-                        "returns the failing field paths only. Do not send 'tenant' "
-                        "or 'masking' (the server sets them). Re-sending the same "
-                        "recipe_id and version returns 'duplicate'."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "recipe": self._doc_input_schema(
-                                recipes.RECIPE_RESOURCE, "One nuvel.recipe/3 recipe object."
-                            )
-                        },
-                        "required": ["recipe"],
-                    },
-                },
-            ]
-        }
-
-    @staticmethod
-    def _trace_input_schema() -> dict:
-        schema = {k: v for k, v in traces.load_schema().items() if k != "$schema"}
-        schema["description"] = "One nuvel.skill_run/1 trace object."
-        return schema
-
-    @staticmethod
-    def _doc_input_schema(resource: str, description: str) -> dict:
-        schema = {k: v for k, v in traces.load_schema(resource).items() if k != "$schema"}
-        schema["description"] = description
-        return schema
+        tools = []
+        for tool in tool_defs.definitions(remote=self.health_runs_only):
+            if not self._tool_enabled(tool["name"]):
+                continue
+            if tool["name"] == "browse_skills":
+                tool = {**tool, "_meta": apps_ext.tool_meta(apps_ext.SKILL_BROWSER)}
+            tools.append(tool_meta.with_meta(tool))
+        return {"tools": sorted(tools, key=lambda t: t["name"])}
 
     def handle_tools_call(self, params):
         tool_name = params.get("name")
@@ -1392,6 +889,10 @@ class SkillsMCPServer:
         if handler is None or not self._tool_enabled(tool_name):
             # Fixed text: never echo the caller-supplied name.
             raise McpError(INVALID_PARAMS, "Unknown tool")
+        if tool_name in RETIRED_TOOLS and tool_name not in self._retired_seen:
+            self._retired_seen.add(tool_name)  # once per name per process
+            log(f"Tool {tool_name} is retired: use {RETIRED_TOOLS[tool_name]}. "
+                "The old name stops working in the next release.")
         try:
             result = handler(args)
         except ToolInputError as exc:
@@ -1399,7 +900,8 @@ class SkillsMCPServer:
                 "content": [{
                     "type": "text",
                     "text": json.dumps(
-                        {"status": "rejected", "errors": exc.errors}, ensure_ascii=False
+                        {"status": "rejected", "errors": exc.errors, **exc.extra},
+                        ensure_ascii=False
                     ),
                 }],
                 "isError": True,
@@ -1417,6 +919,87 @@ class SkillsMCPServer:
         }
 
     # --- Tools ---------------------------------------------------------------
+
+    def tool_find_skills(self, args):
+        """Search with a query; without one, the themes and a catalogue page."""
+        query = _optional_str_arg(args, "query")
+        theme = _optional_str_arg(args, "theme")
+        limit = _int_arg(args, "limit", 10, maximum=50)
+        offset = _int_arg(args, "offset", 0, minimum=0)
+        scope = {"theme": theme} if theme else {}
+        result: dict = {"query": query or ""}
+        if query:
+            found = self.tool_search_skills({
+                "query": query, "limit": limit, "offset": offset, **scope,
+                "include_body": _bool_arg(args, "include_body")})
+            skills, total = found["results"], found["total"]
+        else:
+            found = self.tool_list_skills({"limit": limit, "offset": offset, **scope})
+            skills, total = found["items"], found["total"]
+            if offset == 0:
+                result["themes"] = [{"theme": t["theme"], "count": t["count"]}
+                                    for t in self.tool_list_themes({})["themes"]
+                                    if not theme or t["theme"] == theme]
+        result.update(total=total, count=len(skills), offset=offset, skills=skills)
+        if offset + len(skills) < total:
+            result["next_offset"] = offset + len(skills)
+        return result
+
+    def tool_record(self, args):
+        """One content-free document, routed by its 'schema' to its store."""
+        document = args.get("document")
+        if not isinstance(document, dict):
+            raise ToolInputError(["/document"])
+        schema = document.get("schema")
+        handlers = {
+            traces.SCHEMA_ID: lambda: self.tool_record_run_trace({"trace": document}),
+            recipes.SIGNAL_SCHEMA_ID: lambda: self.tool_record_recipe_signal({"signal": document}),
+            recipes.RECIPE_SCHEMA_ID: lambda: self.tool_share_recipe({"recipe": document}),
+            **{sid: lambda: self.tool_record_ui_event({"event": document})
+               for sid in ui_events.SCHEMAS},
+        }
+        handler = handlers.get(schema) if isinstance(schema, str) else None
+        if handler is None:
+            raise ToolInputError(["/document/schema"], {"schemas": list(tool_defs.RECORD_SCHEMAS)})
+        try:
+            stored = handler()
+        except ToolInputError as exc:
+            # Hosts rarely let the model read resources: the format comes back
+            # with the error, the one time it is needed.
+            raise ToolInputError(exc.errors, {"schema": tool_defs.document_schema(schema)}) from None
+        return {"schema": schema, **stored}
+
+    def tool_suggest_fix(self, args):
+        """Record what went wrong; with a fix, also propose it."""
+        skill = _required_str_arg(args, "skill_name")
+        what = _required_str_arg(args, "what_went_wrong")
+        errors = [f"/{key}" for key, allowed in (("outcome", feedback.OUTCOME_VALUES),
+                                                  ("severity", feedback.SEVERITY_VALUES))
+                  if not (isinstance(args.get(key), str) and args[key] in allowed)]
+        if errors:
+            raise ToolInputError(errors)
+        version = _optional_str_arg(args, "skill_version") or self._lookup_version(skill) or "unknown"
+        fix = _optional_str_arg(args, "suggested_fix")
+        entry = {"skill_name": skill, "skill_version": version, "outcome": args["outcome"],
+                 "severity": args["severity"], "what_didnt": what}
+        for key, target in (("section", "section"), ("what_worked", "what_worked"),
+                            ("harness", "harness")):
+            value = _optional_str_arg(args, key)
+            if value:
+                entry[target] = value
+        if fix:
+            entry["proposed_patch"] = fix
+        if isinstance(args.get("user_corrected"), bool):
+            entry["user_corrected"] = args["user_corrected"]
+        saved = feedback.write_feedback(self.feedback_dir, entry)
+        if saved.get("status") != "recorded":
+            raise ToolInputError(["/skill_name"])
+        result = {"status": "recorded", "feedback_id": saved["feedback_id"]}
+        if fix:
+            result["proposal"] = self.tool_propose_improvement({
+                "skill_name": skill, "current_version": version, "issue": what,
+                "suggested_fix": fix, "harness": _optional_str_arg(args, "harness") or ""})
+        return result
 
     def tool_search_skills(self, args):
         query = _required_str_arg(args, "query")
@@ -1469,8 +1052,9 @@ class SkillsMCPServer:
                          content, matched_in, snippet))
 
         hits.sort(key=lambda h: (-h[0], h[1], h[2]))
+        offset = _int_arg(args, "offset", 0, minimum=0)
         results = []
-        for score, _, t, entry, content, matched_in, snippet in hits[:limit]:
+        for score, _, t, entry, content, matched_in, snippet in hits[offset:offset + limit]:
             item = self._skill_item(t, entry, content)
             item.update(score=score, matched_in=matched_in, snippet=snippet)
             results.append(item)
@@ -1519,7 +1103,7 @@ class SkillsMCPServer:
         """Whether the skill browser should record its visit, and as what.
         Only when record_ui_event is offered here and the server has a
         release version (a bare source tree has none)."""
-        record = self._tool_enabled("record_ui_event") and _SEMVER.fullmatch(SERVER_INFO["version"])
+        record = self._tool_enabled("record") and _SEMVER.fullmatch(SERVER_INFO["version"])
         settings: dict = {"record": bool(record)}
         if record:
             settings["schema"] = ui_events.SCHEMA_ID

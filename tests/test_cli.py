@@ -195,3 +195,22 @@ def test_plain_stdio_does_not_warn(monkeypatch, tmp_path, capsys):
     assert main(["serve", "--feedback-dir", str(tmp_path)]) == 0
     err = capsys.readouterr().err
     assert "--host" not in err and "--port" not in err and "unknown" not in err.lower()
+
+
+def test_hub_audit_reports_what_is_left_out(tmp_path, capsys):
+    import json as json_mod
+
+    from _mcp_http_helpers import make_hub
+    from nuvel_mcp.cli import main
+
+    hub = make_hub(tmp_path / "hub")
+    assert main(["hub", "audit", "--skills-dir", str(hub)]) == 0
+    assert capsys.readouterr().out.strip().endswith("3 of 3 skills published.")
+    skill_md = next(hub.rglob("rollback/SKILL.md"))
+    skill_md.write_text("---\nname: rollback\n---\nno description\n")
+    assert main(["hub", "audit", "--skills-dir", str(hub), "--json"]) == 1
+    report = json_mod.loads(capsys.readouterr().out)
+    left = [s for s in report["skills"] if not s["published"]]
+    assert [s["name"] for s in left] == ["rollback"] and left[0]["reason"]
+    assert main(["hub", "audit", "--skills-dir", str(hub)]) == 1
+    assert "left out  software-development/rollback:" in capsys.readouterr().out

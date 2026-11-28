@@ -50,7 +50,7 @@ def test_discover_names_modern_versions_capabilities_and_identity(server):
 def test_tools_list_is_stamped_cacheable_and_sorted(server):
     result = server.dispatch(modern("tools/list"))["result"]
     names = [tool["name"] for tool in result["tools"]]
-    assert names == sorted(names) and "search_skills" in names
+    assert names == sorted(names) and "find_skills" in names
     assert (result["resultType"], result["cacheScope"]) == ("complete", "private")
     assert isinstance(result["ttlMs"], int)
 

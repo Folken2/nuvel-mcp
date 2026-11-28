@@ -46,10 +46,7 @@ from _mcp_http_helpers import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).parent / "fixtures" / "skill_run_example.json"
 FREE_TEXT = "zz-free-text-from-the-feedback-store-zz"
-PHASE5_TOOLS = {"search_skills", "list_skills", "list_themes", "get_skill", "fence_value",
-                "browse_skills", "audit_hub",
-                "record_run_trace", "record_ui_event", "check_skill_health",
-                "record_recipe_signal", "share_recipe"}
+PHASE5_TOOLS = {"find_skills", "read_skill", "browse_skills", "record", "skill_health"}
 
 
 @pytest.fixture(autouse=True)
@@ -129,10 +126,12 @@ def test_default_tool_set_is_the_phase5_set(launch, hub):
     tools = tool_names(authed(launch(hub)))
     assert set(tools) == PHASE5_TOOLS
     # Remote mode: check_skill_health is listed with 'plugin' required.
-    assert "plugin" in tools["check_skill_health"]["inputSchema"]["required"]
+    assert "plugin" in tools["skill_health"]["inputSchema"]["required"]
 
 
 @pytest.mark.parametrize("tool, arguments", [
+    ("suggest_fix", {"skill_name": "rollback", "outcome": "partial", "severity": "minor",
+                     "what_went_wrong": "x", "suggested_fix": "y"}),
     ("record_feedback", {"skill_name": "rollback", "skill_version": "1.0.0",
                          "outcome": "partial", "severity": "minor", "what_didnt": "x"}),
     ("propose_improvement", {"skill_name": "rollback", "issue": "x", "suggested_fix": "y"}),
@@ -148,8 +147,8 @@ def test_gated_tools_are_refused_by_default(launch, hub, tmp_path, tool, argumen
 
 
 def test_explicit_tools_reenable_a_gated_tool(launch, hub):
-    client = authed(launch(hub, tools=frozenset(PHASE5_TOOLS | {"record_feedback"})))
-    assert set(tool_names(client)) == PHASE5_TOOLS | {"record_feedback"}
+    client = authed(launch(hub, tools=frozenset(PHASE5_TOOLS | {"suggest_fix"})))
+    assert set(tool_names(client)) == PHASE5_TOOLS | {"suggest_fix"}
     body = rpc(client, call("record_feedback", {
         "skill_name": "rollback", "skill_version": "1.0.0", "outcome": "partial",
         "severity": "minor", "what_didnt": "step 2"}))
@@ -205,7 +204,9 @@ def _post(host, port, body, session=None):
 
 @pytest.mark.parametrize("extra, expected", [
     ([], PHASE5_TOOLS),
-    (["--tools", "record_feedback,search_skills"], {"record_feedback", "search_skills"}),
+    (["--tools", "suggest_fix,find_skills"], {"suggest_fix", "find_skills"}),
+    # Retired names still select their successors, with a warning.
+    (["--tools", "record_feedback,search_skills"], {"suggest_fix", "find_skills"}),
 ])
 def test_cli_http_tool_set(hub, tmp_path, extra, expected):
     proc, host, port = _serve_cli(["--skills-dir", str(hub), *extra], tmp_path)
@@ -373,9 +374,8 @@ def test_healthz_feedback_only(launch):
     assert status == 200
     body = json.loads(data)
     assert body["skills"] == 0
-    # Feedback-only: the hub tools are gone, leaving the run-trace, UI event,
-    # health and recipe tools.
-    assert body["tools"] == 5
+    # Feedback-only: the hub tools are gone, leaving record and skill_health.
+    assert body["tools"] == 2
 
 
 def test_storage_errors_are_not_leaked_to_the_http_caller(hub, tmp_path):

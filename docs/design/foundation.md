@@ -21,7 +21,7 @@ before it is built.
   serves one deployment.
 - Skills are resources at `skill://{theme}/{name}` (`text/markdown`), and the hub tools
   (`search_skills`, `list_skills`, `list_themes`, `get_skill`, `install_skill`,
-  `fence_value`) wrap the same index.
+  `fence_value`; seven tools since 5.6) wrap the same index.
 - The feedback tools record content-free run traces, UI events and recipes, and each has
   a versioned JSON Schema. The stores are files or Postgres.
 - The server is also its own OAuth 2.1 authorization server: dynamic registration,
@@ -210,10 +210,30 @@ version can't be named in a request envelope, and a legacy client opens with
   the same JSON as text. Hosts use the annotations to decide what needs confirmation,
   and directory reviews and graders check all three. `tests/test_tool_meta.py` validates
   real results of every tool with `jsonschema`, so a schema can't drift from its handler.
-- A result has a size budget: `get_skill` stops at 60,000 characters at a line and
+- A result has a size budget: `read_skill` stops at 60,000 characters at a line and
   lists the sections to read the rest by. The list tools already stop at 50 items.
 
-### 5.6 Discovery without a session
+### 5.6 The tool set
+
+Seven tools, one job each (`tool_defs.py`): `find_skills`, `read_skill` and
+`browse_skills` to find and read; `record` for every content-free document;
+`skill_health`; and, local only, `install_skill` and `suggest_fix`. The fifteen before
+them overlapped (four ways to find a skill), carried operator work (`audit_hub`, now
+`nuvel-mcp hub audit`) and a string helper (`fence_value`, dropped), and put four full
+document schemas in every `tools/list`: 26 KB over HTTP, now 10 KB.
+
+- **One `record`.** The document's `schema` field routes it to the same validation,
+  masking and store as before. The schemas are resources (`schema://nuvel/...`), and a
+  rejected document returns its schema, because most hosts never let the model read a
+  resource. The skills that ask for a document already give its fields.
+- **Retired names** answer for one release as the tool that replaced it, unlisted, in
+  calls, allow-lists, OAuth scopes and the usage report; the first call to each is
+  logged. Then they go, and so does the one task tool they leave behind (`audit_hub`):
+  the tasks extension stays for long-running tools and agents (6.3, 6.4).
+- A new tool has to do something none of the seven does. Prefer a parameter on an
+  existing one.
+
+### 5.7 Discovery without a session
 
 The Server Card (the experimental server-card extension; SEP-2127 is final, its wire
 format is still marked experimental) is served at `<endpoint>/server-card`, the path
@@ -501,7 +521,7 @@ Each phase is a release and keeps every earlier client working.
 | **1. Skills** | `extensions/skills.py`, new URIs and alias, manifests with digests, directory reads, `resources/updated`. | A client that declares the extension can list, get and read every hub skill and verify each digest. The hub tools behave as before. |
 | **2. Apps** | `extensions/apps.py`, the skill browser view, app-only tools, `ui_event` surface. | The view renders in an MCP Apps host and degrades to text in one without. Then remove the 2024-11-05 HTTP+SSE transport. |
 | **3. Tasks** | `extensions/tasks.py`, the task store and migration, the `inline` executor, `subscriptions/listen` task notifications. | A long tool returns a task, survives a server restart when on Postgres, and is cancellable. A client without the extension still gets a result. |
-| **4. Agents and plugins** | The `remote` executor and `/tasks/<id>/events`, `--plugins-dir`, `extensions/plugins.py`, plugin scopes. (The Server Card shipped early: 5.6.) | A plugin from a plugin repository mounts and serves its skills and a view, and an agent tool runs on a generated agent runtime as a task. |
+| **4. Agents and plugins** | The `remote` executor and `/tasks/<id>/events`, `--plugins-dir`, `extensions/plugins.py`, plugin scopes. (The Server Card shipped early: 5.7.) | A plugin from a plugin repository mounts and serves its skills and a view, and an agent tool runs on a generated agent runtime as a task. |
 
 Moves of existing code into `transports/` and `extensions/` happen in their own PRs,
 apart from behaviour changes, as for the agent packages.

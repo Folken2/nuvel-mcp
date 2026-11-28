@@ -42,9 +42,8 @@ def add_serve_arguments(parser: argparse.ArgumentParser) -> None:
         type=_parse_tools,
         metavar="A,B",
         help="Comma-separated allow-list of tool names to expose. Default: every "
-             "tool on stdio; over HTTP the hub read tools plus record_run_trace "
-             "and check_skill_health (record_feedback, propose_improvement and "
-             "install_skill only when named here).",
+             "tool on stdio; over HTTP find_skills, read_skill, browse_skills, record "
+             "and skill_health (suggest_fix and install_skill only when named here).",
     )
     parser.add_argument(
         "--theme",
@@ -188,6 +187,20 @@ def add_oauth_commands(subparsers: argparse._SubParsersAction) -> None:
     p_revoke.set_defaults(func=_cmd_token_revoke)
 
 
+def _renamed_tools(tools: frozenset[str] | None) -> frozenset[str] | None:
+    """``--tools`` with retired names replaced by the tools that replaced them."""
+    from nuvel_mcp.server import RETIRED_TOOLS
+
+    if tools is None:
+        return None
+    retired = sorted(tools & RETIRED_TOOLS.keys())
+    if retired:
+        print("Warning: --tools: retired tool name(s) "
+              + ", ".join(f"{old} (now {RETIRED_TOOLS[old]})" for old in retired)
+              + "; the old names stop working in the next release.", file=sys.stderr)
+    return frozenset(RETIRED_TOOLS.get(name, name) for name in tools)
+
+
 def _check_tools(tools: frozenset[str] | None) -> bool:
     """Warn about unknown ``--tools`` names; False when none is a real tool."""
     from nuvel_mcp.server import FEEDBACK_TOOLS, HUB_TOOLS
@@ -290,6 +303,7 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
     from nuvel_mcp.recipes import load_recipe_store
     from nuvel_mcp.traces import load_trace_store
 
+    args.tools = _renamed_tools(args.tools)
     if not _check_tools(args.tools):
         return 2
 
@@ -889,15 +903,48 @@ def _clip(value, width: int = 24):
 @_database_command
 def _cmd_report(args: argparse.Namespace, db) -> int:
     from nuvel_mcp.insights import build_report, format_report
-    from nuvel_mcp.server import FEEDBACK_TOOLS, HUB_TOOLS
+    from nuvel_mcp.server import FEEDBACK_TOOLS, HUB_TOOLS, RETIRED_TOOLS
 
     if not 1 <= args.days <= 366:
         print("Error: --days must be between 1 and 366.", file=sys.stderr)
         return 2
     db.migrate()
-    report = build_report(db, args.days, HUB_TOOLS | FEEDBACK_TOOLS)
+    report = build_report(db, args.days, HUB_TOOLS | FEEDBACK_TOOLS, RETIRED_TOOLS)
     print(json.dumps(report, indent=2) if args.json else format_report(report))
     return 0
+
+
+def add_hub_commands(subparsers) -> None:
+    p_hub = subparsers.add_parser("hub", help="Check a skills hub.")
+    hub_sub = p_hub.add_subparsers(dest="hub_command", required=True)
+    p_audit = hub_sub.add_parser(
+        "audit", help="Which skills the Skills extension publishes, and why the rest aren't "
+                      "(exit 1 when any is left out).")
+    p_audit.add_argument("--skills-dir", required=True,
+                         help="Skills hub directory (as for serve).")
+    p_audit.add_argument("--theme", default=None, help="Only this theme.")
+    p_audit.add_argument("--json", action="store_true", help="Print the report as JSON.")
+    p_audit.set_defaults(func=_cmd_hub_audit)
+
+
+def _cmd_hub_audit(args: argparse.Namespace) -> int:
+    from nuvel_mcp.server import SkillsMCPServer
+    from nuvel_mcp.skills_loader import SkillsError, SkillsLoader
+
+    try:
+        loader = SkillsLoader.from_base(args.skills_dir)
+    except SkillsError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    report = SkillsMCPServer(loader).tool_audit_hub({"theme": args.theme} if args.theme else {})
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        for skill in report["skills"]:
+            if not skill["published"]:
+                print(f"left out  {skill['theme']}/{skill['name']}: {skill['reason']}")
+        print(f"{report['published']} of {report['total']} skills published.")
+    return 0 if report["published"] == report["total"] else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -909,5 +956,6 @@ def main(argv: list[str] | None = None) -> int:
     add_oauth_commands(sub)
     add_db_commands(sub)
     add_insight_commands(sub)
+    add_hub_commands(sub)
     args = parser.parse_args(argv)
     return args.func(args)

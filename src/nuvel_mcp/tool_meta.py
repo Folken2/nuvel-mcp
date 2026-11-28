@@ -7,7 +7,8 @@ against the output schema, which also tells the model what comes back. Every
 tool returns its result as ``structuredContent`` too, so the schema always
 has something to check (see ``SkillsMCPServer.handle_tools_call``).
 
-The schemas describe what the handlers in ``server.py`` return, no more:
+Retired tool names (``tool_defs.RETIRED_TOOLS``) are not listed, so have
+none. The schemas describe what the handlers in ``server.py`` return, no more:
 keys a result always carries are ``required``; keys that only some outcomes
 carry are listed but optional. ``tests/test_tool_meta.py`` validates real
 results of every tool against them.
@@ -37,11 +38,6 @@ _SKILL_REF = {
     "author": _STR,
     "version": {**_STR, "description": "The frontmatter version, '' when the skill has none."},
 }
-_SEARCH_HIT = _object({
-    **_SKILL_REF,
-    "score": {**_INT, "description": "Rank: higher is a better match."},
-    "matched_in": {**_STRS, "description": "Fields the query matched: name, description, theme, author, body."},
-}, {"snippet": {**_STR, "description": "Text around the first match in the body."}})
 _COUNTS_30D = {"type": "object", "additionalProperties": _INT}
 _RUNS = _object({
     "last_30_days": {**_COUNTS_30D, "description": "Runs by outcome."},
@@ -60,34 +56,35 @@ _READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
 _RECORD = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
            "openWorldHint": False}
 
+_SKILL_ITEM = _object(_SKILL_REF, {
+    "score": {**_INT, "description": "Rank: higher is a better match (with a query)."},
+    "matched_in": {**_STRS, "description": "Fields the query matched: name, description, theme, author, body."},
+    "snippet": {**_STR, "description": "Text around the first match in the body."},
+})
+_PROPOSAL = _object({
+    "status": {"type": "string", "enum": ["filed", "relayed", "queued"]},
+    "delivery": {"type": "string", "enum": ["github", "relay", "queue"]},
+    "message": _STR, "feedback_id": _STR, "title": _STR,
+}, {"current_version": _STR, "issue_url": {"type": ["string", "null"]},
+    "issue_number": {"type": ["integer", "null"]}, "id": {}})
+
 TOOL_META: dict[str, dict] = {
-    "search_skills": {
-        "title": "Search skills",
+    "find_skills": {
+        "title": "Find skills",
         "annotations": _READ,
         "outputSchema": _object({
-            "query": _STR, "count": _INT,
-            "total": {**_INT, "description": "Matches before the limit."},
-            "results": {"type": "array", "items": _SEARCH_HIT, "description": "Best first."},
+            "query": {**_STR, "description": "'' when listing."},
+            "total": {**_INT, "description": "Skills that match (or in the catalogue)."},
+            "count": _INT, "offset": _INT,
+            "skills": {"type": "array", "items": _SKILL_ITEM,
+                       "description": "Best first with a query; by theme and name without."},
+        }, {
+            "next_offset": {**_INT, "description": "Pass as 'offset' for the next page."},
+            "themes": {"type": "array", "items": _object({"theme": _STR, "count": _INT}),
+                       "description": "Without a query, on the first page."},
         }),
     },
-    "list_skills": {
-        "title": "List skills",
-        "annotations": _READ,
-        "outputSchema": _object({
-            "total": _INT, "count": _INT, "offset": _INT,
-            "items": {"type": "array", "items": _object(_SKILL_REF)},
-        }),
-    },
-    "list_themes": {
-        "title": "List themes",
-        "annotations": _READ,
-        "outputSchema": _object({
-            "count": _INT,
-            "themes": {"type": "array", "items": _object(
-                {"theme": _STR, "count": _INT, "skills": {**_STRS, "description": "Skill names."}})},
-        }),
-    },
-    "get_skill": {
+    "read_skill": {
         "title": "Read a skill",
         "annotations": _READ,
         "outputSchema": _object({
@@ -111,27 +108,35 @@ TOOL_META: dict[str, dict] = {
         "annotations": _READ,
         "outputSchema": _object({
             "query": _STR, "count": _INT, "total": _INT,
-            "skills": {"type": "array", "items": _object(_SKILL_REF, {
-                "score": _INT, "matched_in": _STRS, "snippet": _STR,
-            }), "description": "Search hits (best first), or the whole catalogue for an empty query."},
+            "skills": {"type": "array", "items": _SKILL_ITEM,
+                       "description": "Search hits (best first), or the catalogue for an empty query."},
         }, {"visits": {"type": "object", "description": "How the view records its visits."}}),
     },
-    "audit_hub": {
-        "title": "Audit the skills hub",
-        "annotations": _READ,
+    "record": {
+        "title": "Record a document",
+        # Appends; the same id twice is a no-op ("duplicate").
+        "annotations": _RECORD,
         "outputSchema": _object({
-            "total": _INT,
-            "published": {**_INT, "description": "Skills the Skills extension publishes."},
-            "skills": {"type": "array", "items": _object(
-                {"theme": _STR, "name": _STR, "published": _BOOL},
-                {"reason": {**_STR, "description": "Why the skill is not published."}})},
+            "schema": {**_STR, "description": "The document's schema, as sent."},
+            **_RECORDED,
+        }, {
+            "run_id": {**_STR, "description": "Run traces and page visits."},
+            "signal_id": {**_STR, "description": "Recipe signals."},
+            "recipe_id": {**_STR, "description": "Recipes."},
+            "version": {"type": "integer", "description": "Recipes."},
+            "masked": {**_INT, "description": "Recipes: values the server masked."},
+            "words": _INT,
+            "dropped": {**_STRS, "description": "Recipes: fields dropped because they could not be masked."},
         }),
     },
-    "fence_value": {
-        "title": "Fence a value",
+    "skill_health": {
+        "title": "Skill health",
         "annotations": _READ,
-        "outputSchema": _object({"value": {**_STR, "description": "The value between fencing markers."},
-                                 "source": _STR}),
+        "outputSchema": _object({}, {
+            "skill": _STR, "plugin": _STR, "runs": _RUNS, "ui": _UI,
+            "skill_name": _STR, "total_feedback": _INT, "queued_proposals": _INT,
+            "recommendation": _STR,
+        }),
     },
     "install_skill": {
         "title": "Install a skill",
@@ -149,57 +154,15 @@ TOOL_META: dict[str, dict] = {
             "uri": _STR, "version": _STR,
         }),
     },
-    "check_skill_health": {
-        "title": "Check skill health",
-        "annotations": _READ,
-        "outputSchema": _object({}, {
-            "skill": _STR, "plugin": _STR, "runs": _RUNS, "ui": _UI,
-            "skill_name": _STR, "total_feedback": _INT, "queued_proposals": _INT,
-            "recommendation": _STR,
-        }),
-    },
-    "record_run_trace": {
-        "title": "Record a skill run",
-        "annotations": _RECORD,
-        "outputSchema": _object({**_RECORDED, "run_id": _STR}),
-    },
-    "record_ui_event": {
-        "title": "Record a page visit",
-        "annotations": _RECORD,
-        "outputSchema": _object({**_RECORDED, "run_id": _STR}),
-    },
-    "record_recipe_signal": {
-        "title": "Record a recipe signal",
-        "annotations": _RECORD,
-        "outputSchema": _object({**_RECORDED, "signal_id": _STR}),
-    },
-    "share_recipe": {
-        "title": "Share a recipe",
-        "annotations": _RECORD,
-        "outputSchema": _object({**_RECORDED, "recipe_id": _STR, "version": {"type": "integer"}}, {
-            "masked": {**_INT, "description": "Values the server masked."},
-            "words": _INT,
-            "dropped": {**_STRS, "description": "Fields dropped because they could not be masked."},
-        }),
-    },
-    "record_feedback": {
-        "title": "Record skill feedback",
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
-                        "openWorldHint": False},
-        "outputSchema": _object({"status": {"type": "string", "enum": ["recorded", "error"]},
-                                 "message": _STR}, {"feedback_id": _STR}),
-    },
-    "propose_improvement": {
-        "title": "Propose a skill improvement",
-        # Files a GitHub issue or sends it to a relay.
+    "suggest_fix": {
+        "title": "Suggest a fix",
+        # Writes to the local feedback store; with a fix, may file a GitHub issue.
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
                         "openWorldHint": True},
         "outputSchema": _object({
-            "status": {"type": "string", "enum": ["filed", "relayed", "queued"]},
-            "delivery": {"type": "string", "enum": ["github", "relay", "queue"]},
-            "message": _STR, "feedback_id": _STR, "title": _STR,
-        }, {"current_version": _STR, "issue_url": {"type": ["string", "null"]},
-            "issue_number": {"type": ["integer", "null"]}, "id": {}}),
+            "status": {"const": "recorded"},
+            "feedback_id": _STR,
+        }, {"proposal": {**_PROPOSAL, "description": "When 'suggested_fix' was given."}}),
     },
 }
 

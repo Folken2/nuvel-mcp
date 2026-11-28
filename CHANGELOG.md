@@ -12,6 +12,33 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Changed
+
+- **Fifteen tools are now seven**, each with one job: `find_skills` (was
+  `search_skills`, `list_skills`, `list_themes`), `read_skill` (was
+  `get_skill`), `browse_skills`, `record` (was `record_run_trace`,
+  `record_ui_event`, `record_recipe_signal`, `share_recipe`; the document's
+  `schema` field says which), `skill_health` (was `check_skill_health`),
+  `install_skill` and `suggest_fix` (was `record_feedback` and
+  `propose_improvement`). Over HTTP the default set is five tools and
+  `tools/list` is 10 KB instead of 26 KB (about 2,700 tokens instead of 7,000).
+- `record` carries no document schemas in its definition: they are resources at
+  `schema://nuvel/<name>/<version>`, and a rejected document comes back with its
+  schema.
+- The skill browser reads with `read_skill` and records its visit with `record`.
+
+### Deprecated
+
+- The old tool names still work for one release, unlisted, each as the tool
+  that replaced it, in calls and in `--tools` (with a warning); the server logs
+  the first call to each. They go in the release after this one.
+
+### Removed
+
+- `audit_hub` as a listed tool: it is `nuvel-mcp hub audit --skills-dir DIR`
+  (exit 1 when a skill is left out, `--json`). `fence_value` is dropped. Both
+  old names still answer until the deprecated names go.
+
 ### Added
 
 - Every tool has a `title`, behaviour annotations (`readOnlyHint`,
@@ -26,7 +53,7 @@ From here on the package is versioned and released on its own.
 
 ### Changed
 
-- `get_skill` returns at most 60,000 characters of a `SKILL.md`; a longer one
+- `read_skill` returns at most 60,000 characters of a `SKILL.md`; a longer one
   is cut at a line and says so (`truncated`, `total_chars`, `sections`).
 
 ### Fixed
