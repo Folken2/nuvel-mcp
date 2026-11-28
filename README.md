@@ -123,6 +123,22 @@ naming rules, it has a `description`, and it has at most 512 files and 16 MiB.
 The server log names any skill left out and why. The hub tools
 (`search_skills`, `get_skill`, ...) are unchanged.
 
+### Tool definitions and results
+
+Every tool in `tools/list` has a `title`, the four behaviour annotations
+(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and an
+`outputSchema` (`src/nuvel_mcp/tool_meta.py`). The hub tools and
+`check_skill_health` are read-only; `install_skill` is the one destructive
+tool (it replaces an installed copy, after a backup); the recording tools only
+append, and repeating a call with the same id changes nothing. Every result
+carries `structuredContent` that matches the tool's output schema, and the same
+JSON as text for clients that read only `content`.
+
+`get_skill` returns at most 60,000 characters of a `SKILL.md` (about 15,000
+tokens; hosts limit what one tool result may show the model). A longer one is
+cut at a line, with `truncated: true`, `total_chars` and `sections`, the `## `
+headings to read the rest by with `section`.
+
 ### MCP Apps: the skill browser
 
 The server declares MCP Apps (`io.modelcontextprotocol/ui`). The
@@ -242,6 +258,16 @@ Over HTTP the default tools are the hub read tools plus `record_run_trace`,
 `install_skill` are exposed only when named in `--tools`. The tenant of each
 run trace and UI event is the OAuth `client_id`.
 
+Two things answer without a token, so people and directories can find the
+server. The Server Card (the MCP server-card extension's format: name,
+description, version, website, icons and the `/mcp` endpoint with its protocol
+versions) is at `/mcp/server-card` and, for graders that look there, at
+`/.well-known/mcp.json`, readable from any origin, cached for an hour, with an
+`ETag`. A browser opening `/mcp` gets a page with the endpoint and how to add
+it to Claude, ChatGPT, Claude Code and Cursor. Neither shows the catalogue. Set
+`NUVEL_MCP_WEBSITE_URL` to your own site so directories match the server to
+your listing.
+
 The `Dockerfile` in this repository builds an HTTP server image for container
 platforms. The [deployment guide](https://folken2.github.io/nuvel/how-to/deploy-skills-mcp/)
 covers TLS, scopes, the interactive flow and what is exposed over HTTP.
@@ -289,6 +315,7 @@ All are optional. Command-line flags, where they exist, take precedence.
 | `NUVEL_MCP_RECORD_COUNTRY` | `1` | `0` stops recording the country. |
 | `NUVEL_MCP_OAUTH_STORE` | `~/.nuvel/oauth.json` | OAuth store file (without a database). |
 | `NUVEL_MCP_OAUTH_RECHECK_MS` | `500` | With a database: milliseconds a token check trusts the last read of the OAuth store's change counter (0 to 5000; 0 reads it on every check). A client created or revoked by another process or replica is seen within this time; this process's own changes at once. |
+| `NUVEL_MCP_WEBSITE_URL` | the project's GitHub page | `websiteUrl` in the server's metadata and Server Card (an `https://` URL). |
 | `NUVEL_MCP_PUBLIC_URL` | unset | Public base URL of a remote HTTP server (OAuth resource and issuer). |
 | `NUVEL_MCP_ACCESS_TOKEN` | unset | Bearer token the stdio server checks with `--require-auth`. |
 | `NUVEL_MCP_TASK_TTL` | `86400` | Seconds a task and its result are kept (60 to 604800). |

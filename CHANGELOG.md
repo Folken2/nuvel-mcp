@@ -12,6 +12,23 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Added
+
+- Every tool has a `title`, behaviour annotations (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint`) and an `outputSchema`,
+  and every result carries `structuredContent` matching it (before, only
+  `browse_skills`). The text content is unchanged.
+- `serverInfo` has a `description` and a `websiteUrl`
+  (`NUVEL_MCP_WEBSITE_URL`, default the project's GitHub page).
+- Over HTTP, without a token: the Server Card at `/mcp/server-card` and
+  `/.well-known/mcp.json` (CORS open, cached an hour, `ETag`), and a setup page
+  for a browser that opens `/mcp`, with the endpoint and how to connect it.
+
+### Changed
+
+- `get_skill` returns at most 60,000 characters of a `SKILL.md`; a longer one
+  is cut at a line and says so (`truncated`, `total_chars`, `sections`).
+
 ### Fixed
 
 - Every keep-alive HTTP request waited ~40 ms (Nagle's algorithm against the

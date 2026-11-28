@@ -56,7 +56,7 @@ from importlib import metadata, resources
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
-from nuvel_mcp import feedback, masking, recipes, traces, ui_events
+from nuvel_mcp import feedback, masking, recipes, tool_meta, traces, ui_events
 from nuvel_mcp import usage as usage_mod
 from nuvel_mcp.auth import current_principal
 from nuvel_mcp.extensions import apps as apps_ext
@@ -105,11 +105,26 @@ def brand_asset(name: str) -> bytes:
     return resources.files("nuvel_mcp").joinpath("brand", name).read_bytes()
 
 
+def _website_url() -> str:
+    """NUVEL_MCP_WEBSITE_URL (an https URL), else the project's page.
+
+    Directories match a listing to a server by its website's domain, so a
+    deployment under its own brand sets this to its own site."""
+    raw = os.environ.get("NUVEL_MCP_WEBSITE_URL", "").strip()
+    if raw and not (raw.startswith("https://") and len(raw) > len("https://")
+                    and not any(c.isspace() for c in raw)):
+        print("NUVEL_MCP_WEBSITE_URL is ignored: it must be an https:// URL", file=sys.stderr)
+        raw = ""
+    return raw or "https://github.com/Folken2/nuvel-mcp"
+
+
 # A data: URI so the icon works over stdio too, where the server has no URL.
 SERVER_INFO = {
     "name": "nuvel-skills",
     "title": "nuvel",
     "version": _package_version(),
+    "description": "Agent skills over MCP: search, read and install skills, and record how they went.",
+    "websiteUrl": _website_url(),
     "icons": [{
         "src": "data:image/svg+xml;base64," + base64.b64encode(brand_asset("icon.svg")).decode("ascii"),
         "mimeType": "image/svg+xml",
@@ -164,9 +179,10 @@ _SEMVER = re.compile(r"\d+\.\d+\.\d+")
 # Tools that run as a task (io.modelcontextprotocol/tasks) for a client that
 # declared the extension; any other client gets their result directly.
 TASK_TOOLS = frozenset({"audit_hub"})
-# Tools whose result also goes out as structuredContent (the ones with a view).
-STRUCTURED_TOOLS = frozenset({"browse_skills"})
 RUN_OUTCOMES = ("success", "partial", "failure", "blocked", "skipped")
+# get_skill returns at most this much of a SKILL.md (about 15,000 tokens);
+# a longer one is cut at a line, with its section headings to read the rest.
+MAX_SKILL_CHARS = 60_000
 
 
 class ToolInputError(Exception):
@@ -275,7 +291,9 @@ _REMOTE_DESCRIPTIONS = {
         "Get the full SKILL.md content, frontmatter metadata and version for a "
         "skill by name or 'theme/name'. Pass 'section' to read a single '## ' "
         "section instead of the whole file. 'metadata.template_variables' lists "
-        "any {{ placeholders }} the skill expects you to fill."
+        "any {{ placeholders }} the skill expects you to fill. Over 60,000 "
+        "characters, 'truncated' is true and 'sections' lists the headings to read "
+        "the rest by."
     ),
 }
 
@@ -433,6 +451,12 @@ def extract_section(content: str, section: str) -> str | None:
             break
         collected.append(line)
     return "\n".join(collected).strip()
+
+
+def list_sections(content: str) -> list[str]:
+    """The ``## `` headings of a SKILL.md, in order: the names ``section`` takes."""
+    return [line.strip()[3:].strip() for line in content.splitlines()
+            if line.strip().startswith("## ") and line.strip()[3:].strip()]
 
 
 def _substitute(content: str, var: str, value: str) -> str:
@@ -866,7 +890,7 @@ class SkillsMCPServer:
         tools = self._all_tool_definitions()["tools"]
         if self.health_runs_only:
             tools = [_remote_definition(t) for t in tools]
-        enabled = [t for t in tools if self._tool_enabled(t["name"])]
+        enabled = [tool_meta.with_meta(t) for t in tools if self._tool_enabled(t["name"])]
         return {"tools": sorted(enabled, key=lambda t: t["name"])}
 
     def _all_tool_definitions(self):
@@ -1004,7 +1028,9 @@ class SkillsMCPServer:
                         "Pass 'section' to read a single '## ' section instead of the "
                         "whole file. The response also carries 'health' (the "
                         "check_skill_health report) and 'metadata.template_variables' "
-                        "(any {{ placeholders }} the skill expects you to fill)."
+                        "(any {{ placeholders }} the skill expects you to fill). Over "
+                        "60,000 characters, 'truncated' is true and 'sections' lists the "
+                        "headings to read the rest by."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -1378,18 +1404,17 @@ class SkillsMCPServer:
                 }],
                 "isError": True,
             }
-        # MCP tool results wrap output as a list of content blocks; a tool
-        # with a view also returns the same data as structuredContent.
-        response = {
+        # The result goes out twice: as structuredContent, which the tool's
+        # outputSchema describes (tool_meta.py), and as the same JSON in a
+        # text block for clients that read only content.
+        return {
             "content": [{
                 "type": "text",
                 "text": json.dumps(result, ensure_ascii=False),
             }],
+            "structuredContent": result,
             "isError": False,
         }
-        if tool_name in STRUCTURED_TOOLS:
-            response["structuredContent"] = result
-        return response
 
     # --- Tools ---------------------------------------------------------------
 
@@ -1563,6 +1588,12 @@ class SkillsMCPServer:
         }
         if section is not None:
             result["section"] = section
+        if len(body) > MAX_SKILL_CHARS:
+            # Hosts cap what one tool result may put in front of the model
+            # (Claude Code warns from 25,000 tokens): cut at a line, say so.
+            cut = body.rfind("\n", 0, MAX_SKILL_CHARS) + 1 or MAX_SKILL_CHARS
+            result.update(content=body[:cut], truncated=True, total_chars=len(body),
+                          sections=list_sections(body))
 
         # Health signals from the feedback store (best-effort, no feedback = "ok").
         # Never in remote mode: the store holds other callers' free text.

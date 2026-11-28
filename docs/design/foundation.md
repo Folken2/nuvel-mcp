@@ -205,6 +205,22 @@ version can't be named in a request envelope, and a legacy client opens with
 - Error codes: we move `Skill not found` to `-32602` (already the case) and keep any
   code of our own in `-32000` to `-32019`, listed in `protocol/errors.py`. The existing
   rule stays: an error message never echoes caller input.
+- Every tool lists a `title`, the four behaviour annotations and an `outputSchema`
+  (`tool_meta.py`), and every result carries `structuredContent` that matches it, plus
+  the same JSON as text. Hosts use the annotations to decide what needs confirmation,
+  and directory reviews and graders check all three. `tests/test_tool_meta.py` validates
+  real results of every tool with `jsonschema`, so a schema can't drift from its handler.
+- A result has a size budget: `get_skill` stops at 60,000 characters at a line and
+  lists the sections to read the rest by. The list tools already stop at 50 items.
+
+### 5.6 Discovery without a session
+
+The Server Card (the experimental server-card extension; SEP-2127 is final, its wire
+format is still marked experimental) is served at `<endpoint>/server-card`, the path
+that extension reserves, and at `/.well-known/mcp.json`, where graders look. It carries
+what a directory listing does and nothing a token guards. A browser opening the endpoint
+gets a setup page instead of a 405. The card moved forward from phase 4: listing and
+grading depend on it now, and if the format changes it is one function to update.
 
 ### 5.4 MRTR and `requestState`
 
@@ -485,7 +501,7 @@ Each phase is a release and keeps every earlier client working.
 | **1. Skills** | `extensions/skills.py`, new URIs and alias, manifests with digests, directory reads, `resources/updated`. | A client that declares the extension can list, get and read every hub skill and verify each digest. The hub tools behave as before. |
 | **2. Apps** | `extensions/apps.py`, the skill browser view, app-only tools, `ui_event` surface. | The view renders in an MCP Apps host and degrades to text in one without. Then remove the 2024-11-05 HTTP+SSE transport. |
 | **3. Tasks** | `extensions/tasks.py`, the task store and migration, the `inline` executor, `subscriptions/listen` task notifications. | A long tool returns a task, survives a server restart when on Postgres, and is cancellable. A client without the extension still gets a result. |
-| **4. Agents and plugins** | The `remote` executor and `/tasks/<id>/events`, `--plugins-dir`, `extensions/plugins.py`, plugin scopes. Server Card when it leaves beta. | A plugin from a plugin repository mounts and serves its skills and a view, and an agent tool runs on a generated agent runtime as a task. |
+| **4. Agents and plugins** | The `remote` executor and `/tasks/<id>/events`, `--plugins-dir`, `extensions/plugins.py`, plugin scopes. (The Server Card shipped early: 5.6.) | A plugin from a plugin repository mounts and serves its skills and a view, and an agent tool runs on a generated agent runtime as a task. |
 
 Moves of existing code into `transports/` and `extensions/` happen in their own PRs,
 apart from behaviour changes, as for the agent packages.

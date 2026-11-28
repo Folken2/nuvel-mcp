@@ -81,7 +81,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from nuvel_mcp import oauth, usage
+from nuvel_mcp import discovery, oauth, usage
 from nuvel_mcp.auth import current_principal
 from nuvel_mcp.clientip import client_ip, trust_forwarded_for
 from nuvel_mcp.oauth import (
@@ -995,6 +995,8 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         GET /sse) need a bearer token (``--no-auth`` is loopback-only).
         """
         origin = self.headers.get("Origin")
+        if self.command in ("GET", "HEAD", "OPTIONS") and self._path() in discovery.CARD_PATHS:
+            return  # the server card is public and CORS-open by design
         if origin and not self._origin_ok(origin):
             raise _Reject(HTTPStatus.FORBIDDEN, "Origin not allowed")
 
@@ -1416,6 +1418,10 @@ class McpRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):  # noqa: N802
         def route():
+            if self._path() in discovery.CARD_PATHS:
+                self._send(HTTPStatus.NO_CONTENT, headers={
+                    **discovery.CARD_HEADERS, "Access-Control-Max-Age": str(CORS_MAX_AGE)})
+                return
             self._send(HTTPStatus.NO_CONTENT, headers={
                 "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
                 # Mcp-Protocol-Version / Last-Event-ID are sent by newer MCP clients.
@@ -1429,7 +1435,8 @@ class McpRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         self._route({"/healthz": self._get_healthz, "/mcp": self._get_mcp, "/sse": self._get_sse,
-                     **{path: self._get_brand for path in _BRAND_FILES}})
+                     **{path: self._get_brand for path in _BRAND_FILES},
+                     **{path: self._get_server_card for path in discovery.CARD_PATHS}})
 
     def do_POST(self):  # noqa: N802
         self._route({"/mcp": self._post_mcp, "/messages": self._post_messages})
@@ -1445,6 +1452,15 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         name, content_type = _BRAND_FILES[self._path()]
         self._send(HTTPStatus.OK, brand_asset(name), content_type,
                    {"Cache-Control": "public, max-age=86400"})
+
+    def _get_server_card(self) -> None:
+        # Unauthenticated and readable from any origin: what a directory shows.
+        body, etag = discovery.card_body(discovery.server_card(self._origin(), SERVER_INFO))
+        headers = {**discovery.CARD_HEADERS, "ETag": etag}
+        if discovery.etag_matches(self.headers.get("If-None-Match"), etag):
+            self._send(HTTPStatus.NOT_MODIFIED, headers=headers)
+            return
+        self._send(HTTPStatus.OK, body, discovery.CARD_MEDIA_TYPE, headers)
 
     # --- MCP routes ---------------------------------------------------------------------
 
@@ -1711,6 +1727,10 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _get_mcp(self) -> None:
+        if discovery.wants_html(self.headers.get("Accept")):
+            # Someone opened the URL in a browser: how to connect, nothing more.
+            self._send_html(HTTPStatus.OK, discovery.setup_page(self._origin(), SERVER_INFO))
+            return
         info = self._authenticate()
         if not accepts_sse(self.headers.get("Accept")):
             raise _Reject(HTTPStatus.METHOD_NOT_ALLOWED,
