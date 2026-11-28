@@ -30,6 +30,7 @@ import re
 import stat
 import sys
 import threading
+import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,10 @@ SCHEME = "skill://"
 SKILL_FILE = "SKILL.md"
 MAX_FILES = 512
 MAX_BYTES = 16 * 1024 * 1024
+# How long a skill's file list and entry are reused before the hub is read
+# again. Every listing and read would otherwise walk, stat and parse the hub;
+# a change shows within this (clients cache lists for minutes anyway).
+HUB_CACHE_S = 1.0
 PAGE_SIZE = 100
 DIRECTORY_MIME = "inode/directory"
 # Agent Skills naming: lowercase letters, digits and single hyphens, 64 at most.
@@ -149,6 +154,9 @@ class SkillsExtension:
         self.scoped_entries = scoped_entries
         self._digests: dict[str, tuple[int, int, str]] = {}
         self._lock = threading.Lock()
+        # (kind, key) -> (expires_at, value or the exception it raised)
+        self._cache: dict[tuple, tuple[float, object]] = {}
+        self._refreshing: set[tuple] = set()  # keys a thread is reading again
         self._logged: set[tuple[str, str, str]] = set()
 
     def settings(self) -> dict:
@@ -211,8 +219,40 @@ class SkillsExtension:
 
     # --- entries ---------------------------------------------------------------------
 
+    def _cached(self, key: tuple, compute):
+        """*compute()*, reused for HUB_CACHE_S; an exception is reused as well.
+        When an entry expires, one thread reads the hub again while the others
+        keep the previous value meanwhile, so a busy server doesn't have every
+        thread re-read the same skill at once."""
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get(key)
+            fresh = hit is not None and hit[0] > now
+            stale_ok = hit is not None and not fresh and key in self._refreshing
+            if not fresh and not stale_ok:
+                self._refreshing.add(key)
+        if fresh or stale_ok:
+            value = hit[1]
+        else:
+            try:
+                value = compute()
+            except (Unservable, SkillsError, OSError, McpError) as exc:
+                value = exc
+            finally:
+                with self._lock:
+                    self._refreshing.discard(key)
+            with self._lock:
+                self._cache[key] = (now + HUB_CACHE_S, value)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
     def entry(self, theme: str, index_entry: dict) -> dict:
         """The extension's ``Skill`` entry, or raise :class:`Unservable`."""
+        key = ("entry", theme, str(index_entry.get("name")), str(index_entry.get("path")))
+        return self._cached(key, lambda: self._entry(theme, index_entry))
+
+    def _entry(self, theme: str, index_entry: dict) -> dict:
         name = index_entry.get("name")
         if not isinstance(name, str) or len(name) > 64 or not _NAME.fullmatch(name):
             raise Unservable("its name breaks the Agent Skills naming rules")
@@ -292,6 +332,9 @@ class SkillsExtension:
         return {"resources": page, **extra}
 
     def _skill_files(self, theme: str, name: str) -> list[SkillFile]:
+        return self._cached(("files", theme, name), lambda: self._read_skill_files(theme, name))
+
+    def _read_skill_files(self, theme: str, name: str) -> list[SkillFile]:
         index_entry = self._find(theme, name)
         if index_entry is None:
             raise McpError(INVALID_PARAMS, _NOT_FOUND)

@@ -12,6 +12,35 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Fixed
+
+- Every keep-alive HTTP request waited ~40 ms (Nagle's algorithm against the
+  client's delayed ACK): connections now set `TCP_NODELAY`.
+- A burst of new connections could be reset: the listen backlog was 5, now 256.
+- `tools/call` with `arguments` that isn't an object returned an internal
+  error; it is now `-32602`.
+- Connections that open and send nothing (or half a request line) could hold
+  every `NUVEL_MCP_MAX_CONNECTIONS` slot behind a trusted proxy, so normal
+  requests got 503 until the header deadline. When the cap is full, the
+  connection that has waited longest for its next request (at least 1 s) is
+  now closed to admit the new one; only a cap full of requests being served
+  answers 503.
+
+### Changed
+
+- The Skills extension reuses each skill's file list and entry for 1 second
+  (one thread refreshes while others keep the previous value), and `index.json`
+  is parsed again only when it changes: `skills/list` no longer reads the whole
+  hub on every call. A change to the hub shows within that second.
+- A token check on the Postgres OAuth store trusts the last read of its
+  change counter for 500 ms (`NUVEL_MCP_OAUTH_RECHECK_MS`, 0 to read it every
+  time), and is otherwise one round trip, not two. A client revoked by another
+  process or replica is refused within that time; this process's own changes
+  apply at once. During a database outage, tokens already checked keep working
+  for that long, then authentication fails closed as before.
+- `docs/load-test.md` and `scripts/loadgen.py`: the load test and its results
+  (120 workers: 209 → 548 req/s, p50 → 66 ms, no resets).
+
 ### Changed
 
 - **Breaking for deployments:** `nuvel-mcp serve --transport http` with

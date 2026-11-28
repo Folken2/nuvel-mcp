@@ -446,7 +446,21 @@ def _oauth_store(db):
     if os.environ.get("NUVEL_MCP_OAUTH_STORE", "").strip():
         print("NUVEL_MCP_OAUTH_STORE is ignored: OAuth state is in the database "
               "(nuvel-mcp db import copies the file in).", file=sys.stderr)
-    return PostgresOAuthStore(db)
+    return PostgresOAuthStore(db, recheck_s=_oauth_recheck_s())
+
+
+def _oauth_recheck_s() -> float:
+    """``NUVEL_MCP_OAUTH_RECHECK_MS`` (0 to 5000, default 500) in seconds: how
+    long a token check trusts the last read of the store's change counter."""
+    raw = os.environ.get("NUVEL_MCP_OAUTH_RECHECK_MS", "").strip()
+    try:
+        ms = int(raw) if raw else 500
+    except ValueError:
+        ms = -1
+    if not 0 <= ms <= 5000:
+        raise SystemExit("NUVEL_MCP_OAUTH_RECHECK_MS must be a whole number of "
+                         "milliseconds from 0 to 5000")
+    return ms / 1000
 
 
 def _oauth_provider_for_http(loopback: bool, public_url: str | None, db=None):

@@ -249,7 +249,7 @@ def _wait_for_a_free_slot(httpd):
     # A handler thread frees its slot only after writing its reply, so the
     # client can read the reply first. A leaked slot times out here instead.
     deadline = time.monotonic() + TIMEOUT
-    while httpd._slots._value < 1 and time.monotonic() < deadline:
+    while httpd.slots.free < 1 and time.monotonic() < deadline:
         time.sleep(0.01)
 
 
@@ -1004,11 +1004,14 @@ def test_request_deadline_leaves_normal_requests_and_sse_alone(server_factory):
 def test_connections_over_the_cap_get_503_and_a_slot_frees_up(server_factory):
     import socket
     client = server_factory(max_connections=2, read_timeout=5.0, request_deadline=5.0)
+    # Headers in, body still to come: both are requests being served, which
+    # the cap never evicts (idle ones give way: test_performance_guards).
+    head = _post_head(client, 100)
     stalled = [socket.create_connection((client.host, client.port), timeout=TIMEOUT)
                for _ in range(2)]
     try:
         for sock in stalled:
-            sock.sendall(b"POST /mcp HTTP/1.1\r\n")
+            sock.sendall(head)
         time.sleep(0.3)  # let the accept loop hand both to handler threads
         data, _ = _raw(client, b"", wait=0)
         assert data.startswith(b"HTTP/1.1 503") and b"Retry-After: 1" in data
@@ -1037,7 +1040,8 @@ def test_connection_cap_503_drains_pending_bytes_before_closing(server_factory):
     import socket
     client = server_factory(max_connections=1)
     httpd = client.httpd
-    assert httpd._slots.acquire(blocking=False)  # the cap is reached
+    holder = object()  # one busy connection: the cap is reached
+    assert httpd.slots.admit(holder) and httpd.slots.busy(holder)
     listener = socket.create_server(("127.0.0.1", 0))
     try:
         with socket.create_connection(listener.getsockname(), timeout=TIMEOUT) as sock:
@@ -1052,7 +1056,7 @@ def test_connection_cap_503_drains_pending_bytes_before_closing(server_factory):
             assert sock.recv(4096) == b""  # FIN, not ConnectionResetError
     finally:
         listener.close()
-        httpd._slots.release()
+        httpd.slots.release(holder)
 
 
 def test_dispatch_resets_the_principal_after_a_handler_raises():

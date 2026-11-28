@@ -232,7 +232,8 @@ def test_a_skill_over_the_file_limit_is_not_published(server, monkeypatch, capsy
     assert "more than 3 files" in capsys.readouterr().err
 
 
-def test_a_changed_file_gets_a_new_digest(server, hub):
+def test_a_changed_file_gets_a_new_digest(server, hub, monkeypatch):
+    monkeypatch.setattr(skills_ext, "HUB_CACHE_S", 0)
     invoice = hub / "docs" / "pdf-processing" / "templates" / "invoice.md"
     before = result(server, "skills/get", {"uri": PDF})["skill"]["resources"]
     invoice.write_bytes(b"# Invoice v2, longer\n")
@@ -288,3 +289,20 @@ def test_over_http_a_file_is_read_with_its_name_header(hub):
     finally:
         httpd.stop()
         thread.join(TIMEOUT)
+
+
+def test_the_hub_is_read_again_only_after_the_cache_window(server, hub, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(skills_ext.time, "monotonic", lambda: clock[0])
+    invoice = hub / "docs" / "pdf-processing" / "templates" / "invoice.md"
+    uri = "skill://docs/pdf-processing/templates/invoice.md"
+
+    def digest():
+        resources = result(server, "skills/get", {"uri": PDF})["skill"]["resources"]
+        return {r["uri"]: r for r in resources}[uri]["digest"]
+
+    before = digest()
+    invoice.write_bytes(b"# Invoice, changed\n")
+    assert digest() == before  # within the window: the cached manifest
+    clock[0] += skills_ext.HUB_CACHE_S + 0.01
+    assert digest() != before  # after it: read again

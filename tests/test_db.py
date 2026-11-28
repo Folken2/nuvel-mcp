@@ -8,6 +8,7 @@ import copy
 import json
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -366,10 +367,12 @@ def test_recipe_store_signals_and_versions(pg_db):
 # --- OAuth store ------------------------------------------------------------------------
 
 
-def _provider(db):
+def _provider(db, recheck_s=0.0):
+    # recheck_s=0: every check reads the counter, so another instance's write
+    # is seen at once (the default window is tested below).
     from nuvel_mcp.db.stores import PostgresOAuthStore
 
-    return OAuthProvider(OAuthConfig(), PostgresOAuthStore(db))
+    return OAuthProvider(OAuthConfig(), PostgresOAuthStore(db, recheck_s=recheck_s))
 
 
 def test_oauth_writes_are_seen_by_another_instance(pg_db):
@@ -379,6 +382,15 @@ def test_oauth_writes_are_seen_by_another_instance(pg_db):
     assert [c["client_id"] for c in b.list_clients()] == [record["client_id"]]
     assert b.validate_url_key(key).client_id == record["client_id"]
     assert b.revoke(record["client_id"])["url_keys"] == 1
+    assert a.validate_url_key(key) is None
+
+
+def test_oauth_revocation_elsewhere_is_seen_within_the_recheck_window(pg_db):
+    a, b = _provider(pg_db, recheck_s=0.3), _provider(pg_db)
+    record, key = b.create_client("tester", url_key=True)
+    assert a.validate_url_key(key).client_id == record["client_id"]
+    b.revoke(record["client_id"])
+    time.sleep(0.35)
     assert a.validate_url_key(key) is None
 
 
@@ -462,7 +474,7 @@ def test_oauth_database_failure_fails_closed():
     _, key = provider.create_client("tester", url_key=True)
     db.pool.close()
     with pytest.raises(OAuthStoreError) as exc:
-        with PostgresOAuthStore(db).reading():
+        with PostgresOAuthStore(db, recheck_s=0).reading():
             pass
     assert "OAuth store unavailable" in str(exc.value)
     with pytest.raises(OAuthStoreError):

@@ -140,10 +140,18 @@ class SkillsLoader:
         return self.skills_dir / "index.json"
 
     def load_index(self) -> dict:
-        """Load and return the parsed ``index.json``."""
+        """Load and return the parsed ``index.json``, parsed again only when
+        the file changes (by modification time and size)."""
         try:
+            info = os.stat(self.index_path)
+            key = (info.st_mtime_ns, info.st_size)
+            cached = getattr(self, "_index_cache", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
             with open(self.index_path, encoding="utf-8") as f:
-                return json.load(f)
+                index = json.load(f)
+            self._index_cache = (key, index)
+            return index
         except OSError as exc:
             raise SkillsError(f"Cannot read {self.index_path}: {exc}")
         except json.JSONDecodeError as exc:
