@@ -221,17 +221,23 @@ kernel turns that into the wire result.
   gets `-32602`, with a fixed message.
 - **Key.** The key comes from a new variable, `NUVEL_MCP_STATE_KEY` (32 or more bytes,
   base64). Without it, the key is random per process, which is right for stdio and
-  wrong for replicas. Over HTTP with `NUVEL_MCP_PUBLIC_URL` set, the server warns at
-  start without the key; it will refuse to start once a shipped tool asks for input,
-  so that today's deployments don't break on an upgrade that changes nothing for them. Rotation is a comma-separated list: the first key signs, any
-  key verifies.
+  wrong for replicas. `nuvel-mcp serve` over HTTP with `NUVEL_MCP_PUBLIC_URL` set refuses
+  to start without the key (decided: enforced before any shipped tool asks for input, so
+  deployments are ready when one does); code embedding the library through `make_server`
+  gets a warning. Rotation is a comma-separated list: the first key signs, any key
+  verifies.
 - **Capabilities are respected.** If the client did not declare `elicitation`, the tool
   must have a fallback, normally a tool error that says what is missing. The kernel
   refuses to emit an input request of a kind the client did not declare.
-- **Legacy clients.** On a 2025-11-25 session, the adapter turns an `InputRequired`
-  into a real `elicitation/create` request on the session stream, then resumes the tool
-  with the answer. That keeps one way of writing tools for both eras. Until the first
-  tool needs it, a legacy session gets an error naming 2026-07-28 instead.
+- **Legacy clients.** On a 2025-11-25 session, the adapter (`protocol/legacy.py`) turns an
+  `InputRequired` into the server's own requests, then resumes the tool with the answers.
+  That keeps one way of writing tools for both eras: a tool sees every answer so far in
+  `input_responses` and its saved `state`, on any path (MRTR retry, task, legacy). Built:
+  over stdio the main loop matches replies by id, no threads; over Streamable HTTP the
+  asking POST becomes an SSE stream and the replies arrive as POSTs on the session, with
+  a 10-minute limit. It asks only a session that declared the capability (elicitation also
+  needs 2025-06-18 or later); the deprecated HTTP+SSE transport and batched POSTs get an
+  error instead.
 - Sampling is deprecated, so no tool of ours will ask for it.
 
 ### 5.5 Subscriptions and notifications
@@ -356,9 +362,12 @@ HTTP request, and so how a background agent is reached.
 - **Methods.**
   - `tasks/get` returns the status and, once finished, `result` or `error`.
   - `tasks/update` delivers `inputResponses` when the status is `input_required`, using
-    the same `inputRequests` shape as MRTR. No task tool asks for input yet, so no
-    response is ever outstanding and an update is acknowledged and ignored, as the
-    extension asks for keys that aren't outstanding.
+    the same `inputRequests` shape as MRTR. Built: a task tool that raises
+    `InputRequired` waits as `input_required` (request keys new over the task's life, of
+    kinds the creating client declared); answers for outstanding keys are stored with the
+    task, others ignored; once all are in, the tool runs again with every answer so far.
+    The work to resume is held in memory, so a task waiting across a restart fails on its
+    next update rather than hanging.
   - `tasks/cancel` cancels.
   - Over HTTP, `Mcp-Name` carries the `taskId`.
   - Status changes also go out as `notifications/tasks` on `subscriptions/listen`.

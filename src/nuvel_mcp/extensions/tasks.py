@@ -15,6 +15,8 @@ only; the 2025-11-25 tasks were a different, experimental design.
 
 from __future__ import annotations
 
+import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -22,13 +24,15 @@ from datetime import datetime, timezone
 from nuvel_mcp.auth import current_principal
 from nuvel_mcp.protocol import envelope
 from nuvel_mcp.protocol.errors import (
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     METHOD_NOT_FOUND,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     McpError,
 )
-from nuvel_mcp.tasks.runner import TaskRunner
-from nuvel_mcp.tasks.store import new_record
+from nuvel_mcp.protocol.mrtr import InputRequired
+from nuvel_mcp.tasks.runner import INTERRUPTED, TaskRunner
+from nuvel_mcp.tasks.store import TERMINAL, new_record
 
 IDENTIFIER = "io.modelcontextprotocol/tasks"
 POLL_INTERVAL_MS = 1000
@@ -78,6 +82,11 @@ class TasksExtension:
         self.runner = runner
         self.ttl_s = ttl_s
         self._last_purge = 0.0
+        # task id -> how to (re)run it: (work(answers, state), check_input, on_done).
+        # In memory: a task waiting for input that outlives this process can't
+        # resume, and its next tasks/update fails it as interrupted.
+        self._work: dict[str, tuple] = {}
+        self._lock = threading.Lock()
 
     def settings(self) -> dict:
         return {}
@@ -93,15 +102,49 @@ class TasksExtension:
             self._last_purge = now
             self.store().purge(now)
 
-    def create(self, tool: str, work, on_done=None) -> dict:
-        """Start *work* as a task; the CreateTaskResult once the record is stored."""
+    def create(self, tool: str, work, on_done=None, check_input=None) -> dict:
+        """Start ``work(answers, state)`` as a task; the CreateTaskResult once the
+        record is stored. *check_input* vets a tool's input requests (the
+        creating client's capabilities) before the task asks for them."""
         now = time.time()
         self._maybe_purge(now)
         record = new_record(uuid.uuid4().hex, current_principal.get(), tool, self.ttl_s,
                             self.runner.run_id, now)
         self.store().create(record)  # durable before the client hears of it
-        self.runner.submit(record["task_id"], work, on_done)
+        task_id = record["task_id"]
+        with self._lock:
+            self._work[task_id] = (work, check_input, on_done)
+        self._submit(task_id, {}, None)
         return {"resultType": "task", **detailed(record)}
+
+    def _submit(self, task_id: str, answers: dict, state) -> None:
+        work, _, _ = self._work[task_id]
+        self.runner.submit(task_id, lambda: work(answers, state),
+                           on_done=self._finished, on_input=lambda needed: self._asks(task_id, needed))
+
+    def _finished(self, task_id: str) -> None:
+        record = self.store().get(task_id)
+        with self._lock:
+            entry = self._work.get(task_id)
+            if record is None or record["status"] in TERMINAL:
+                self._work.pop(task_id, None)
+        if entry is not None and entry[2] is not None:
+            entry[2](task_id)
+
+    def _asks(self, task_id: str, needed: InputRequired) -> dict:
+        """The fields of a task that now waits for input. A tool's request keys
+        must be new over the task's life (the extension's rule), and of kinds
+        the client declared."""
+        _, check_input, _ = self._work[task_id]
+        record = self.store().get(task_id) or {}
+        if not needed.requests or set(needed.requests) & set(record.get("answered_keys", [])):
+            print("task: a tool asked for no input, or reused an answered key",
+                  file=sys.stderr, flush=True)
+            raise McpError(INTERNAL_ERROR, "Internal error")
+        if check_input is not None:
+            check_input(needed.requests)
+        return {"status": "input_required", "input_requests": needed.requests,
+                "tool_state": needed.state, "status_message": "Waiting for input"}
 
     # --- methods ---------------------------------------------------------------------
 
@@ -134,16 +177,47 @@ class TasksExtension:
         return detailed(self._own(params))
 
     def handle_update(self, params: dict) -> dict:
-        # No task here asks for input, so no response is ever outstanding: the
-        # extension says to ignore those, after checking the task is the caller's.
-        self._own(params)
-        if not isinstance(params.get("inputResponses"), dict):
+        """Answers to a waiting task's input requests. Keys not outstanding are
+        ignored (the extension's rule); once every request is answered, the
+        tool runs again with all the answers so far and its saved state."""
+        record = self._own(params)
+        responses = params.get("inputResponses")
+        if not isinstance(responses, dict):
             raise McpError(INVALID_PARAMS, "inputResponses must be an object")
+        with self._lock:
+            record = self.store().get(record["task_id"]) or record
+            outstanding = record.get("input_requests") or {}
+            if record["status"] != "input_required":
+                return {}
+            matched = {k: v for k, v in responses.items() if k in outstanding and isinstance(v, dict)}
+            if not matched:
+                return {}
+            now = time.time()
+            answers = {**record.get("input_responses", {}), **matched}
+            remaining = {k: v for k, v in outstanding.items() if k not in matched}
+            fields = {"input_responses": answers, "input_requests": remaining,
+                      "answered_keys": [*record.get("answered_keys", []), *matched],
+                      "updated_at": now}
+            task_id = record["task_id"]
+            if not remaining:
+                if task_id not in self._work:  # waiting since before this process
+                    fields.update(status="failed", error=INTERRUPTED)
+                else:
+                    fields.update(status="working", status_message="", runner=self.runner.run_id,
+                                  heartbeat_at=now)
+            self.store().update(task_id, fields)
+            if not remaining and task_id in self._work:
+                self._submit(task_id, answers, record.get("tool_state"))
         return {}
 
     def handle_cancel(self, params: dict) -> dict:
         record = self._own(params)
-        if record["status"] not in ("completed", "failed", "cancelled"):
+        if record["status"] == "input_required":  # not running: cancelled now
+            self.store().update(record["task_id"], {"status": "cancelled", "input_requests": {},
+                                                    "updated_at": time.time()})
+            with self._lock:
+                self._work.pop(record["task_id"], None)
+        elif record["status"] not in TERMINAL:
             self.store().update(record["task_id"], {"cancel_requested": True,
                                                     "updated_at": time.time()})
             self.runner.cancel(record["task_id"])

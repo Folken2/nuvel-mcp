@@ -178,3 +178,24 @@ def test_sdk_listen_over_stdio(hub):
         env={"NUVEL_FEEDBACK_DIR": os.environ["NUVEL_FEEDBACK_DIR"],
              "NUVEL_MCP_WATCH_INTERVAL": "0.1"})
     _check_update(*asyncio.run(_listen_for_update(params, _touch_onboarding(hub))))
+
+
+def test_sdk_legacy_client_answers_a_mid_call_question(httpd):
+    """2025-11-25 has no retry: the server sends elicitation/create itself and
+    the SDK's elicitation callback answers it (stdio: tests/test_legacy_input.py)."""
+    httpd.mcp._tools["ask"] = _ask_tool
+    httpd.mcp._allowed_tools = httpd.mcp._allowed_tools | {"ask"}
+    prompts: list[str] = []
+
+    async def on_elicit(context, params: types.ElicitRequestParams):
+        prompts.append(params.message)
+        return types.ElicitResult(action="accept", content={"name": "Grace"})
+
+    async def run():
+        async with Client(httpd.url + "/mcp", mode="legacy", elicitation_callback=on_elicit,
+                          read_timeout_seconds=TIMEOUT) as client:
+            return client.protocol_version, await client.call_tool("ask", {})
+
+    version, result = asyncio.run(run())
+    assert version == "2025-11-25" and prompts == ["Who is asking?"]
+    assert json.loads(result.content[0].text) == {"hello": "Grace", "state": {"asked": True}}

@@ -93,7 +93,7 @@ from nuvel_mcp.oauth import (
     OAuthStoreError,
     TokenInfo,
 )
-from nuvel_mcp.protocol import envelope, headers as mcp_headers, subscriptions, versions
+from nuvel_mcp.protocol import envelope, headers as mcp_headers, legacy, subscriptions, versions
 from nuvel_mcp.protocol.errors import HEADER_MISMATCH, HTTP_STATUS, McpError
 from nuvel_mcp.server import (
     INTERNAL_ERROR,
@@ -128,6 +128,17 @@ SESSION_NOT_FOUND = -32001
 SERVER_BUSY = -32003
 
 _STREAM_CLOSED = object()  # queue sentinel: end the SSE stream
+# How long a legacy call that asked the client for input waits for the answers.
+ASK_TIMEOUT = 600.0
+
+
+def _cannot_ask(response, where: str):
+    """An Ask that this route can't carry, as the error the call gets instead."""
+    if isinstance(response, legacy.Ask):
+        return error_response(response.msg_id, INVALID_REQUEST,
+                              f"This request needs input from the client, which {where} "
+                              "can't carry")
+    return response
 _QUERY = re.compile(r"\?\S*")
 # A URL key: the segment after /k/ on any path, and any nvuk_ run wherever it
 # turns up (a key pasted into the wrong place).
@@ -320,6 +331,10 @@ class Session:
         self.stream_lock = threading.Lock()
         # The client app its initialize named (sanitized), for usage events.
         self.client_info: dict = {}
+        # What its initialize negotiated, and the server's own requests still
+        # waiting on a reply (request id -> the queue of the POST that asked).
+        self.legacy = legacy.LegacySession()
+        self.asked: dict = {}
 
     def touch(self) -> None:
         self.last_seen = time.monotonic()
@@ -1133,15 +1148,22 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         request never inherits it. The session's client app (and the caller's
         country, never its address) are set the same way for usage events.
         """
+        with self._as_caller(info, session):
+            return self._dispatch_each(messages)
+
+    @contextlib.contextmanager
+    def _as_caller(self, info: TokenInfo | None, session: Session | None):
         reset = current_principal.set(info.tenant if info else None)
         # A modern request has no session: it names its client app itself.
         reset_client = usage.current_session_client.set(
             session.client_info if session is not None else {})
+        reset_legacy = legacy.current_session.set(session.legacy if session is not None else None)
         reset_country = usage.current_country.set(self._country())
         try:
-            return self._dispatch_each(messages)
+            yield
         finally:
             usage.current_country.reset(reset_country)
+            legacy.current_session.reset(reset_legacy)
             usage.current_session_client.reset(reset_client)
             current_principal.reset(reset)
 
@@ -1423,6 +1445,7 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         else:
             session = self._session_or_404(self.headers.get(SESSION_HEADER), "streamable", info)
 
+        messages = self._take_replies(session, messages)
         try:
             responses = self._dispatch_all(messages, info, session)
         except BaseException:
@@ -1430,6 +1453,12 @@ class McpRequestHandler(BaseHTTPRequestHandler):
                 self.server.sessions.terminate(session.id)
             raise
         headers = {SESSION_HEADER: session.id}
+        asks = [r for r in responses if isinstance(r, legacy.Ask)]
+        if asks and not is_batch and accepts_sse(self.headers.get("Accept")):
+            self._ask_over_sse(info, session, asks[0], headers)
+            return
+        responses = [_cannot_ask(r, "this request (send it alone, accepting text/event-stream)")
+                     for r in responses]
         if is_init and (not responses or "error" in responses[0]):
             self.server.sessions.terminate(session.id)
             headers = {}
@@ -1443,6 +1472,59 @@ class McpRequestHandler(BaseHTTPRequestHandler):
                        {**headers, "Cache-Control": "no-cache"})
             return
         self._send_json(HTTPStatus.OK, responses if is_batch else responses[0], headers)
+
+    @staticmethod
+    def _take_replies(session: Session, messages: list) -> list:
+        """Hand the client's replies to the server's own requests to the POST
+        waiting on them; the rest go on to the dispatcher."""
+        rest = []
+        for message in messages:
+            if (isinstance(message, dict) and "method" not in message
+                    and isinstance(message.get("id"), str) and message["id"] in session.asked):
+                session.asked.pop(message["id"]).put(message)
+            else:
+                rest.append(message)
+        return rest
+
+    def _ask_over_sse(self, info: TokenInfo | None, session: Session, ask, headers: dict) -> None:
+        """Answer a legacy call that needs input on an SSE stream: the server's
+        requests out, the client's replies in (on later POSTs), then the
+        call's response. A client that doesn't answer in ASK_TIMEOUT, or goes
+        away, ends it."""
+        inbox: queue.Queue = queue.Queue()
+        sent: list[str] = []
+        deadline = time.monotonic() + ASK_TIMEOUT
+        try:
+            self._open_sse(headers)
+            response = ask
+            while isinstance(response, legacy.Ask):
+                for request in response.outgoing():
+                    session.asked[request["id"]] = inbox
+                    sent.append(request["id"])
+                    self.wfile.write(sse_event(request))
+                self.wfile.flush()
+                while response.out:
+                    try:
+                        reply = inbox.get(timeout=self.server.config.ping_interval)
+                    except queue.Empty:
+                        if (self.server.stopping.is_set() or session.closed.is_set()
+                                or time.monotonic() > deadline):
+                            response.failed = True
+                            response.out.clear()
+                            break
+                        self.wfile.write(b": waiting for the client\n\n")
+                        self.wfile.flush()
+                        continue
+                    response.receive(reply)
+                with self._as_caller(info, session):
+                    response = self.server.mcp.resume_ask(response)
+            self.wfile.write(sse_event(response))
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass  # the client went away: the call ends with it
+        finally:
+            for request_id in sent:
+                session.asked.pop(request_id, None)
 
     def _post_mcp_modern(self, info: TokenInfo | None, message: dict) -> None:
         """A 2026-07-28 request: no session, its headers checked against its
@@ -1520,7 +1602,7 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         finally:
             broker.close(sub)
 
-    def _open_sse(self) -> None:
+    def _open_sse(self, headers: dict | None = None) -> None:
         self.close_connection = True
         # Every write is bounded (sendall's timeout is its total duration), so
         # a client that stops reading frees this thread after read_timeout.
@@ -1530,7 +1612,8 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
-        for key, value in {**self._security_headers(), **self._cors_headers()}.items():
+        for key, value in {**self._security_headers(), **self._cors_headers(),
+                           **(headers or {})}.items():
             self.send_header(key, value)
         self.end_headers()
 
@@ -1574,7 +1657,7 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         messages, _ = self._parse_jsonrpc(self._read_body())
         self._check_scopes(info, messages)
         for response in self._dispatch_all(messages, info, session):
-            session.send(response)
+            session.send(_cannot_ask(response, "the deprecated HTTP+SSE transport"))
         self._send(HTTPStatus.ACCEPTED)
 
     # --- OAuth routes (unauthenticated by design) -----------------------------------------

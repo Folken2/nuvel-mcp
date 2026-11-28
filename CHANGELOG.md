@@ -12,6 +12,26 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking for deployments:** `nuvel-mcp serve --transport http` with
+  `NUVEL_MCP_PUBLIC_URL` set now refuses to start without
+  `NUVEL_MCP_STATE_KEY` (exit 2, with how to generate one). Set the same key on
+  every replica. Local use (stdio, or HTTP without a public URL) is unchanged.
+
+### Added
+
+- Tasks that ask for input: a task tool raising `InputRequired` waits as
+  `input_required` with its `inputRequests`; `tasks/update` stores answers for
+  outstanding keys (others ignored) and, once all are in, runs the tool again
+  with every answer so far. Answers are kept with the task, under its rules.
+- Legacy (2025-era) sessions can be asked for input mid-call: the server sends
+  `elicitation/create` (or sampling, roots) itself and resumes the call with
+  the replies, over stdio and over Streamable HTTP (an SSE response; 10-minute
+  limit), when the session declared the capability.
+- CI runs the skill browser in Chromium (`browser` job);
+  `NUVEL_MCP_REQUIRE_BROWSER=1` makes the check fail instead of skip.
+
 ### Added
 
 - OAuth Client ID Metadata Documents: a `client_id` that is an https URL is

@@ -281,12 +281,25 @@ def _serve(monkeypatch, args):
 REMOTE = ["--host", "0.0.0.0", "--allow-remote"]
 
 
+STATE_KEY = "c3RhdGUta2V5LWZvci10ZXN0cy1vbmx5LTMyLWJ5dGVzISE="  # 35 bytes, base64
+
+
 def test_cli_none_mode_starts_remote_without_github(monkeypatch, capsys):
     monkeypatch.setenv("NUVEL_OAUTH_LOGIN", "none")
     monkeypatch.setenv("NUVEL_MCP_PUBLIC_URL", "https://mcp.example.test")
+    monkeypatch.setenv("NUVEL_MCP_STATE_KEY", STATE_KEY)
     rc, seen = _serve(monkeypatch, REMOTE)
     assert rc == 0 and seen["provider"].config.login_mode == "none"
     assert "NUVEL_OAUTH_ALLOWED_USERS" not in capsys.readouterr().err
+
+
+def test_cli_deployment_needs_a_state_key(monkeypatch, capsys):
+    monkeypatch.setenv("NUVEL_OAUTH_LOGIN", "none")
+    monkeypatch.setenv("NUVEL_MCP_PUBLIC_URL", "https://mcp.example.test")
+    monkeypatch.delenv("NUVEL_MCP_STATE_KEY", raising=False)
+    rc, seen = _serve(monkeypatch, REMOTE)
+    assert rc == 2 and seen == {}  # never served
+    assert "NUVEL_MCP_STATE_KEY is required" in capsys.readouterr().err
 
 
 def test_cli_none_mode_still_needs_public_url(monkeypatch, capsys):

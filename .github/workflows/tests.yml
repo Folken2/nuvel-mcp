@@ -60,6 +60,38 @@ jobs:
       - name: Run the SDK conformance checks
         run: python -m pytest tests/test_conformance_sdk.py -q
 
+  # The MCP Apps views in a real Chromium, through the minimal host in
+  # tests/apps_host.js (the suite above skips this without Node Playwright).
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[test]"
+          npm install --global playwright@1.63.0
+          npx --yes playwright@1.63.0 install --with-deps chromium
+
+      - name: Run the view in Chromium
+        env:
+          NUVEL_MCP_REQUIRE_BROWSER: "1"  # fail, never skip, if the browser is missing
+        run: |
+          export NODE_PATH="$(npm root -g)"
+          python -m pytest tests/test_apps_view.py -q
+
   # The check whose absence caused #119: in a fresh venv with nothing else in
   # it, `pip install .` must succeed from this tree alone and the server must
   # start. Runs from outside the checkout so nothing is imported from it.

@@ -79,9 +79,22 @@ gets `400` with `-32020`. An unknown method is `404`. Requests are not batched.
 Tools may ask the client for input mid-call (multi round-trip requests,
 `resultType: "input_required"`). The `requestState` the client echoes back is
 sealed with HMAC-SHA256 and bound to the caller, the call and a 10-minute
-expiry. Set `NUVEL_MCP_STATE_KEY` on every replica of an HTTP deployment;
-without it each process uses its own random key and a retry that reaches
-another process is refused.
+expiry. `nuvel-mcp serve` refuses to start an HTTP deployment (one with
+`NUVEL_MCP_PUBLIC_URL`) without `NUVEL_MCP_STATE_KEY`: set the same key on
+every replica, or a retry that reaches another process (or this one after a
+restart) is refused. Locally (stdio, or HTTP without a public URL) each
+process uses its own random key.
+
+On a 2025-era session (one opened with `initialize`), which has no retry, the
+server asks the client itself: it sends the `elicitation/create` (or
+`sampling/createMessage`, `roots/list`) requests, waits for the replies, and
+runs the tool again with every answer so far and its saved state. Over stdio
+the requests share stdout; over Streamable HTTP the call is answered as an SSE
+stream that carries the requests (send it alone, accepting
+`text/event-stream`), and the replies come back as POSTs on the session; a
+client that doesn't answer within 10 minutes ends the call. Elicitation needs
+a session at 2025-06-18 or later that declared `elicitation`; otherwise, and on
+the deprecated HTTP+SSE transport, the call gets an error saying why.
 
 ### Skills extension
 
@@ -137,7 +150,12 @@ extension on that request is answered with `resultType: "task"` and a task id;
 the client polls `tasks/get` (or listens with `subscriptions/listen` and
 `taskIds`) until it is `completed`, `failed` or `cancelled`, and may
 `tasks/cancel` it. Any other client gets the result directly. Over HTTP the
-task methods need `Mcp-Name` set to the task id.
+task methods need `Mcp-Name` set to the task id. A task whose tool asks for
+input waits as `input_required` with its `inputRequests` (of kinds the client
+declared); `tasks/update` delivers answers for the outstanding keys, and once
+all are in the tool runs again with every answer so far. The answers are kept
+in the task record under the same rules as its result. A task still waiting
+when its server restarts can't resume: the next `tasks/update` fails it.
 
 `audit_hub` (read scope, on by default over HTTP) reports which hub skills the
 Skills extension publishes and why the others aren't.
@@ -272,7 +290,7 @@ All are optional. Command-line flags, where they exist, take precedence.
 | `NUVEL_MCP_TASK_TTL` | `86400` | Seconds a task and its result are kept (60 to 604800). |
 | `NUVEL_MCP_TASK_WORKERS` | `4` | Tasks run at once in one server process (1 to 64); the rest wait. |
 | `NUVEL_MCP_WATCH_INTERVAL` | `2` | Seconds between checks of the hub's files for `subscriptions/listen` streams (0.05 to 3600). |
-| `NUVEL_MCP_STATE_KEY` | random per process | Key(s) sealing the `requestState` of multi round-trip requests: 32 or more random bytes, base64; comma-separate several to rotate (the first signs, any opens). Set the same value on every replica. An invalid key stops the server. |
+| `NUVEL_MCP_STATE_KEY` | random per process | Key(s) sealing the `requestState` of multi round-trip requests: 32 or more random bytes, base64; comma-separate several to rotate (the first signs, any opens). Set the same value on every replica. Required with `NUVEL_MCP_PUBLIC_URL`; an invalid key stops the server. |
 | `NUVEL_OAUTH_LOGIN` | GitHub login | `none` disables interactive login (operator-issued clients only). |
 | `NUVEL_OAUTH_GITHUB_CLIENT_ID`, `NUVEL_OAUTH_GITHUB_CLIENT_SECRET` | unset | GitHub OAuth app for the interactive login. |
 | `NUVEL_OAUTH_ALLOWED_USERS` | unset | Comma-separated GitHub users allowed to sign in. |
@@ -319,8 +337,10 @@ skipped. `pip install -e ".[test,conformance]"` adds the official MCP SDK, and
 protocol eras, over stdio and HTTP. With Node and Playwright installed,
 `tests/test_apps_view.py` also runs the skill browser in Chromium through a
 minimal Apps host (`tests/apps_host.js`); set `NUVEL_MCP_SCREENSHOT_DIR` to keep
-its screenshots. CI (`.github/workflows/tests.yml`) runs the suite on Python 3.11–3.13,
-a clean-install smoke test and the Postgres suites. The recorded clean-install
+its screenshots (`NUVEL_MCP_REQUIRE_BROWSER=1` makes it fail rather than skip
+when the browser is missing). CI (`.github/workflows/tests.yml`) runs the suite on
+Python 3.11–3.13, the browser check, a clean-install smoke test and the Postgres
+suites. The recorded clean-install
 and CI results are in [docs/verification.md](docs/verification.md).
 
 ## Releasing

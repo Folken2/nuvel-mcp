@@ -119,8 +119,8 @@ def test_garbage_state_is_refused_with_the_same_text(server, state):
 def test_a_legacy_session_cannot_be_asked_for_input(server):
     message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                "params": {"name": "ask", "arguments": {}}}
-    error = server.dispatch(message)["error"]
-    assert error["code"] == -32600 and "2026-07-28" in error["message"]
+    error = server.dispatch(message)["error"]  # no initialize: nothing to ask with
+    assert error["code"] == -32600 and "input from the client" in error["message"]
 
 
 def test_input_required_is_refused_outside_the_three_methods(server):
