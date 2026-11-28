@@ -20,7 +20,9 @@ dependencies = []
 postgres = ["psycopg[binary,pool]>=3.2,<4"]
 # serve --with-org-memory: template resolution via nuvel.memory from nuvel-cli.
 org-memory = ["nuvel-cli>=0.4"]
-test = ["pytest>=8"]
+# jsonschema: tests/test_tool_meta.py checks real tool results against their
+# outputSchema with an independent validator.
+test = ["pytest>=8", "jsonschema>=4.18"]
 # tests/test_conformance_sdk.py: the official MCP SDK's client as an
 # independent check of the wire format. Test-only; the server never imports it.
 # PyYAML reads SKILL.md frontmatter as YAML 1.1 hosts do (tests/test_frontmatter.py).
