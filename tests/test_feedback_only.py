@@ -24,10 +24,9 @@ def test_no_hub_lists_only_feedback_tools(tmp_path):
 
 def test_constants():
     assert FEEDBACK_TOOLS == {"record", "skill_health", "suggest_fix"}
-    assert HUB_TOOLS == {"find_skills", "read_skill", "browse_skills", "install_skill"}
+    assert HUB_TOOLS == {"find_skills", "read_skill", "browse_skills"}
     assert not (HUB_TOOLS & FEEDBACK_TOOLS)
-    assert HTTP_DEFAULT_TOOLS == {"find_skills", "read_skill", "browse_skills", "record",
-                                  "skill_health"}
+    assert HTTP_DEFAULT_TOOLS == HUB_TOOLS | FEEDBACK_TOOLS
 
 
 def test_tools_allowlist_filters_list_and_call(tmp_path):

@@ -14,30 +14,40 @@ From here on the package is versioned and released on its own.
 
 ### Changed
 
-- **Fifteen tools are now seven**, each with one job: `find_skills` (was
-  `search_skills`, `list_skills`, `list_themes`), `read_skill` (was
-  `get_skill`), `browse_skills`, `record` (was `record_run_trace`,
-  `record_ui_event`, `record_recipe_signal`, `share_recipe`; the document's
-  `schema` field says which), `skill_health` (was `check_skill_health`),
-  `install_skill` and `suggest_fix` (was `record_feedback` and
-  `propose_improvement`). Over HTTP the default set is five tools and
-  `tools/list` is 10 KB instead of 26 KB (about 2,700 tokens instead of 7,000).
+- **Fifteen tools are now six**, each with one job, all on by default over HTTP
+  and stdio: `find_skills` (was `search_skills`, `list_skills`, `list_themes`),
+  `read_skill` (was `get_skill`), `browse_skills`, `record` (was
+  `record_run_trace`, `record_ui_event`, `record_recipe_signal`,
+  `share_recipe`; the document's `schema` field says which), `skill_health`
+  (was `check_skill_health`) and `suggest_fix` (was `record_feedback` and
+  `propose_improvement`). Over HTTP `tools/list` is 12.7 KB instead of 25.6 KB
+  (about 3,400 tokens instead of 7,000).
+- `suggest_fix` works over HTTP: suggestions are screened (emails, URLs, phone
+  numbers and long numbers refused by field), kept 90 days for the operator
+  (`nuvel-mcp suggestions list`), counted for their sender in `skill_health`,
+  and never logged, relayed or filed automatically. On stdio it writes the local
+  feedback store and proposes the fix as before. New table `suggestions`
+  (migration 0006).
 - `record` carries no document schemas in its definition: they are resources at
   `schema://nuvel/<name>/<version>`, and a rejected document comes back with its
   schema.
 - The skill browser reads with `read_skill` and records its visit with `record`.
+- The tasks extension is declared only when a tool runs as a task; no shipped
+  tool does now.
 
 ### Deprecated
 
 - The old tool names still work for one release, unlisted, each as the tool
   that replaced it, in calls and in `--tools` (with a warning); the server logs
-  the first call to each. They go in the release after this one.
+  the first call to each. `record_feedback` and `propose_improvement` answer on
+  stdio only. They all go in the release after this one.
 
 ### Removed
 
-- `audit_hub` as a listed tool: it is `nuvel-mcp hub audit --skills-dir DIR`
-  (exit 1 when a skill is left out, `--json`). `fence_value` is dropped. Both
-  old names still answer until the deprecated names go.
+- `install_skill` and `nuvel_mcp.installer`: hosts load skills from the server.
+  `NUVEL_SKILLS_INSTALL_DIR` is no longer read.
+- `audit_hub` (the server logs the skills it leaves out when it starts) and
+  `fence_value`.
 
 ### Added
 

@@ -42,8 +42,8 @@ def add_serve_arguments(parser: argparse.ArgumentParser) -> None:
         type=_parse_tools,
         metavar="A,B",
         help="Comma-separated allow-list of tool names to expose. Default: every "
-             "tool on stdio; over HTTP find_skills, read_skill, browse_skills, record "
-             "and skill_health (suggest_fix and install_skill only when named here).",
+             "tool (find_skills, read_skill, browse_skills, record, skill_health, "
+             "suggest_fix).",
     )
     parser.add_argument(
         "--theme",
@@ -328,8 +328,8 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
     usage = None
     if db is not None:
         from nuvel_mcp.db.stores import (
-            PostgresRecipeStore, PostgresTaskStore, PostgresTraceStore, PostgresUiEventStore,
-            PostgresUsageStore)
+            PostgresRecipeStore, PostgresSuggestionStore, PostgresTaskStore, PostgresTraceStore,
+            PostgresUiEventStore, PostgresUsageStore)
         from nuvel_mcp.usage import UsageRecorder
 
         cleanup.callback(db.close)
@@ -338,7 +338,7 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
             cleanup.callback(usage.close)  # LIFO: flushed before the pool closes
     else:
         PostgresRecipeStore = PostgresTraceStore = PostgresUiEventStore = None
-        PostgresTaskStore = None
+        PostgresTaskStore = PostgresSuggestionStore = None
     country_lookup, error = _country_lookup(usage)
     if error:
         print(f"Error: {error}", file=sys.stderr)
@@ -379,6 +379,8 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
             recipe_store=recipe_store,
             ui_event_store=ui_event_store,
             task_store=PostgresTaskStore(db) if PostgresTaskStore is not None else None,
+            suggestion_store=(PostgresSuggestionStore(db) if PostgresSuggestionStore is not None
+                              else None),
             usage=usage,
             database=db,
         )
@@ -914,37 +916,57 @@ def _cmd_report(args: argparse.Namespace, db) -> int:
     return 0
 
 
-def add_hub_commands(subparsers) -> None:
-    p_hub = subparsers.add_parser("hub", help="Check a skills hub.")
-    hub_sub = p_hub.add_subparsers(dest="hub_command", required=True)
-    p_audit = hub_sub.add_parser(
-        "audit", help="Which skills the Skills extension publishes, and why the rest aren't "
-                      "(exit 1 when any is left out).")
-    p_audit.add_argument("--skills-dir", required=True,
-                         help="Skills hub directory (as for serve).")
-    p_audit.add_argument("--theme", default=None, help="Only this theme.")
-    p_audit.add_argument("--json", action="store_true", help="Print the report as JSON.")
-    p_audit.set_defaults(func=_cmd_hub_audit)
+def add_suggestion_commands(subparsers) -> None:
+    p_sug = subparsers.add_parser(
+        "suggestions", help="Read the skill suggestions remote callers sent (suggest_fix).")
+    sug_sub = p_sug.add_subparsers(dest="suggestions_command", required=True)
+    p_list = sug_sub.add_parser("list", help="Suggestions from the last --days days, oldest first.")
+    p_list.add_argument("--skill", default=None, help="Only this skill.")
+    p_list.add_argument("--days", type=int, default=30, help="How far back (1 to 90, default 30).")
+    p_list.add_argument("--json", action="store_true", help="Print them as JSON.")
+    p_list.add_argument("--feedback-dir", default=None,
+                        help="Without a database: the server's feedback directory.")
+    p_list.set_defaults(func=_cmd_suggestions_list)
 
 
-def _cmd_hub_audit(args: argparse.Namespace) -> int:
-    from nuvel_mcp.server import SkillsMCPServer
-    from nuvel_mcp.skills_loader import SkillsError, SkillsLoader
+def _cmd_suggestions_list(args: argparse.Namespace) -> int:
+    import time
 
-    try:
-        loader = SkillsLoader.from_base(args.skills_dir)
-    except SkillsError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    from nuvel_mcp.feedback import resolve_feedback_dir
+    from nuvel_mcp.insights import printable
+    from nuvel_mcp.suggestions import LocalSuggestionStore
+
+    if not 1 <= args.days <= 90:
+        print("Error: --days must be between 1 and 90.", file=sys.stderr)
         return 2
-    report = SkillsMCPServer(loader).tool_audit_hub({"theme": args.theme} if args.theme else {})
-    if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+    db, error = _open_database()
+    if error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+    if db is not None:
+        from nuvel_mcp.db.stores import PostgresSuggestionStore
+
+        store = PostgresSuggestionStore(db)
     else:
-        for skill in report["skills"]:
-            if not skill["published"]:
-                print(f"left out  {skill['theme']}/{skill['name']}: {skill['reason']}")
-        print(f"{report['published']} of {report['total']} skills published.")
-    return 0 if report["published"] == report["total"] else 1
+        store = LocalSuggestionStore(resolve_feedback_dir(args.feedback_dir))
+    try:
+        found = store.list(time.time() - args.days * 86400, args.skill)
+    finally:
+        if db is not None:
+            db.close()
+    if args.json:
+        print(json.dumps(found, indent=2, ensure_ascii=False))
+        return 0
+    for record in found:
+        when = time.strftime("%Y-%m-%d", time.gmtime(record["created_at"]))
+        where = f" ({printable(record['section'])})" if record.get("section") else ""
+        print(f"{when}  {record['skill']} {record.get('skill_version', '')}{where}  "
+              f"{record['outcome']}/{record['severity']}  [{record.get('tenant') or '-'}]")
+        print(f"  went wrong: {printable(record['what_went_wrong'])}")
+        if record.get("suggested_fix"):
+            print(f"  fix:        {printable(record['suggested_fix'])}")
+    print(f"{len(found)} suggestion(s) in the last {args.days} days.")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -956,6 +978,6 @@ def main(argv: list[str] | None = None) -> int:
     add_oauth_commands(sub)
     add_db_commands(sub)
     add_insight_commands(sub)
-    add_hub_commands(sub)
+    add_suggestion_commands(sub)
     args = parser.parse_args(argv)
     return args.func(args)

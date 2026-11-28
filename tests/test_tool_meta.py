@@ -56,8 +56,7 @@ def test_read_only_tools_are_exactly_the_ones_that_write_nothing(mcp):
     tools = _listed(mcp)
     assert {n for n, t in tools.items() if t["annotations"]["readOnlyHint"]} == {
         "find_skills", "read_skill", "browse_skills", "skill_health"}
-    assert {n for n, t in tools.items() if t["annotations"]["destructiveHint"]} == {
-        "install_skill"}
+    assert not any(t["annotations"]["destructiveHint"] for t in tools.values())
 
 
 def _uuid() -> str:
@@ -73,7 +72,6 @@ def _documents() -> list[dict]:
 
 
 def _calls(tmp_path) -> list[tuple[str, dict]]:
-    target = str(tmp_path / "installed")
     trace, event, signal, recipe = _documents()
     return [
         ("find_skills", {}),
@@ -84,9 +82,6 @@ def _calls(tmp_path) -> list[tuple[str, dict]]:
         ("find_skills", {"query": "nothing-matches-this"}),
         ("read_skill", {"name": "rollback"}),
         ("browse_skills", {"query": ""}),
-        ("install_skill", {"name": "rollback", "target_dir": target}),
-        ("install_skill", {"name": "rollback", "target_dir": target, "confirm": True}),
-        ("install_skill", {"name": "rollback", "target_dir": target, "confirm": True}),
         ("skill_health", {"skill_name": "rollback"}),
         ("skill_health", {"skill_name": "rollback", "plugin": "chief-of-staff"}),
         ("record", {"document": trace}),
@@ -121,6 +116,10 @@ def test_every_result_matches_its_output_schema(mcp, tmp_path):
 def test_remote_results_match_too(mcp):
     mcp.enable_remote_mode()
     tools = _listed(mcp)
+    result = _call(mcp, "suggest_fix", {"skill_name": "rollback", "outcome": "partial",
+                                        "severity": "minor", "what_went_wrong": "step 2 is stale",
+                                        "suggested_fix": "use the new flag"})
+    jsonschema.validate(result["structuredContent"], tools["suggest_fix"]["outputSchema"])
     result = _call(mcp, "skill_health", {"skill_name": "rollback", "plugin": "chief-of-staff"})
     jsonschema.validate(result["structuredContent"], tools["skill_health"]["outputSchema"])
     result = _call(mcp, "read_skill", {"name": "rollback"})
@@ -229,8 +228,6 @@ def test_suggest_fix_names_bad_fields_not_their_values(mcp):
     ("list_skills", {}),
     ("list_themes", {}),
     ("get_skill", {"name": "rollback"}),
-    ("audit_hub", {}),
-    ("fence_value", {"value": "x"}),
     ("check_skill_health", {"skill_name": "rollback"}),
 ])
 def test_retired_names_still_answer_but_are_not_listed(mcp, old, arguments):

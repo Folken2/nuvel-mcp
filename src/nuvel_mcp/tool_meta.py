@@ -134,35 +134,25 @@ TOOL_META: dict[str, dict] = {
         "annotations": _READ,
         "outputSchema": _object({}, {
             "skill": _STR, "plugin": _STR, "runs": _RUNS, "ui": _UI,
+            "suggestions": _object({"last_30_days": _object({
+                "total": _INT, "by_severity": _COUNTS_30D})},
+                description="Suggestions you sent about this skill (over HTTP)."),
             "skill_name": _STR, "total_feedback": _INT, "queued_proposals": _INT,
             "recommendation": _STR,
         }),
     },
-    "install_skill": {
-        "title": "Install a skill",
-        # Replaces an existing copy of the skill (after a backup) when confirmed.
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True,
-                        "openWorldHint": False},
-        "outputSchema": _object({
-            "status": {**_STR, "description": "planned (confirm=false), installed, noop (already up to date) or blocked."},
-            "skill": _STR, "target": _STR, "target_dir": _STR,
-            "files": _INT, "paths": _STRS,
-        }, {
-            "action": {"type": ["string", "null"]},
-            "backup": {"type": ["string", "null"]},
-            "error": {"type": ["string", "null"]},
-            "uri": _STR, "version": _STR,
-        }),
-    },
     "suggest_fix": {
         "title": "Suggest a fix",
-        # Writes to the local feedback store; with a fix, may file a GitHub issue.
+        # Locally: the feedback store, and with a fix maybe a GitHub issue.
+        # Over HTTP: kept for the operator.
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
                         "openWorldHint": True},
-        "outputSchema": _object({
-            "status": {"const": "recorded"},
-            "feedback_id": _STR,
-        }, {"proposal": {**_PROPOSAL, "description": "When 'suggested_fix' was given."}}),
+        "outputSchema": _object({"status": {"const": "recorded"}}, {
+            "feedback_id": {**_STR, "description": "Local server."},
+            "proposal": {**_PROPOSAL, "description": "Local server, when 'suggested_fix' was given."},
+            "suggestion_id": {**_STR, "description": "Over HTTP."},
+            "kept_days": {**_INT, "description": "Over HTTP: how long the report is kept."},
+        }),
     },
 }
 

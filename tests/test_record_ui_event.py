@@ -198,7 +198,7 @@ def test_remote_health_is_scoped_to_the_caller(tmp_path, example):
         body = health(s, skill_name="dashboard", plugin="chief-of-staff")
     finally:
         current_principal.reset(token)
-    assert set(body) == {"skill", "plugin", "runs", "ui"}
+    assert set(body) == {"skill", "plugin", "runs", "ui", "suggestions"}
     assert body["ui"]["last_30_days"]["visits"] == 1
     assert body["ui"]["last_30_days"]["events"]["view.today"] == 3
 

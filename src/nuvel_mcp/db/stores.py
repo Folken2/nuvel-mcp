@@ -131,6 +131,51 @@ class PostgresUiEventStore:
             return [row[0] for row in conn.execute(sql, params)]
 
 
+class PostgresSuggestionStore:
+    """``suggestions``: one row per suggestion (:mod:`nuvel_mcp.suggestions`),
+    deleted once expired."""
+
+    def __init__(self, db: Database):
+        self.db = db
+        self._table = db.table("suggestions")
+
+    def append(self, record: dict) -> None:
+        with self.db.connection() as conn:
+            conn.execute(
+                f"INSERT INTO {self._table} (suggestion_id, tenant, skill, severity, "
+                "created_at, expires_at, record) VALUES "
+                "(%s, %s, %s, %s, to_timestamp(%s), to_timestamp(%s), %s)",
+                (record["suggestion_id"], record.get("tenant"), record["skill"],
+                 record["severity"], record["created_at"], record["expires_at"],
+                 self.db.jsonb(record)))
+            conn.execute(f"DELETE FROM {self._table} WHERE expires_at <= now()")
+
+    def count(self, skill: str, since: float, tenant: str | None) -> dict[str, int]:
+        sql = (f"SELECT severity, count(*) FROM {self._table} "
+               "WHERE skill = %s AND created_at >= to_timestamp(%s)")
+        params: list = [skill, since]
+        if tenant is not None:
+            sql += " AND tenant = %s"
+            params.append(tenant)
+        with self.db.connection() as conn:
+            return {row[0]: row[1] for row in conn.execute(sql + " GROUP BY severity", params)}
+
+    def list(self, since: float, skill: str | None = None) -> list[dict]:
+        sql = f"SELECT record FROM {self._table} WHERE created_at >= to_timestamp(%s)"
+        params: list = [since]
+        if skill is not None:
+            sql += " AND skill = %s"
+            params.append(skill)
+        with self.db.connection() as conn:
+            return [row[0] for row in conn.execute(sql + " ORDER BY created_at, suggestion_id",
+                                                   params)]
+
+    def purge(self, now: float) -> int:
+        with self.db.connection() as conn:
+            return conn.execute(f"DELETE FROM {self._table} WHERE expires_at <= to_timestamp(%s)",
+                                (now,)).rowcount
+
+
 class PostgresTaskStore:
     """``tasks``: one row per task (:mod:`nuvel_mcp.tasks.store`), deleted once
     expired. Updates lock the row, so concurrent writers on any replica merge

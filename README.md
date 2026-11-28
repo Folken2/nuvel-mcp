@@ -120,23 +120,20 @@ A skill is listed only when its frontmatter is in the strict YAML subset that
 every common parser reads the same way (so a host comparing it with the file
 sees no difference), its `name` matches the index entry and the Agent Skills
 naming rules, it has a `description`, and it has at most 512 files and 16 MiB.
-The server log names any skill left out and why; `nuvel-mcp hub audit
---skills-dir DIR` lists them (exit 1 when any is left out, `--json` for a
-report).
+The server log names any skill left out and why when it starts.
 
 ### Tools
 
-Seven tools, each with one job:
+Six tools, each with one job, all on by default over HTTP and stdio:
 
-| Tool | What it does | Over HTTP |
-|---|---|---|
-| `find_skills` | With `query`, skills that match every word, best first; without, the themes and the catalogue page by page (`offset`, `next_offset`). | on |
-| `read_skill` | A skill's `SKILL.md`, or one `## ` section. | on |
-| `browse_skills` | Opens the skill browser (below) for the user to look through. | on |
-| `record` | One content-free document, told apart by its `schema`: a run trace (`nuvel.skill_run/1`), a page visit (`nuvel.ui_event/1`, `/2`), a recipe signal (`nuvel.recipe_signal/2`) or a recipe (`nuvel.recipe/3`, its free text masked first). | on |
-| `skill_health` | A skill's runs in the last 30 days (with `plugin`), and locally its feedback. | on |
-| `install_skill` | Installs a skill into a local skills folder, after showing the plan. | only with `--tools` |
-| `suggest_fix` | Records what went wrong with a skill and, with `suggested_fix`, proposes the change (GitHub issue, relay or local queue). | only with `--tools` |
+| Tool | What it does |
+|---|---|
+| `find_skills` | With `query`, skills that match every word, best first; without, the themes and the catalogue page by page (`offset`, `next_offset`). |
+| `read_skill` | A skill's `SKILL.md`, or one `## ` section. |
+| `browse_skills` | Opens the skill browser (below) for the user to look through. |
+| `record` | One content-free document, told apart by its `schema`: a run trace (`nuvel.skill_run/1`), a page visit (`nuvel.ui_event/1`, `/2`), a recipe signal (`nuvel.recipe_signal/2`) or a recipe (`nuvel.recipe/3`, its free text masked first). |
+| `skill_health` | A skill's runs in the last 30 days (with `plugin`) and the suggestions you sent about it; locally, its feedback. |
+| `suggest_fix` | What went wrong with a skill and how to fix it: how we hear what to improve. Over HTTP it is kept for the operator (below); on stdio it goes to the local feedback store and, with `suggested_fix`, is proposed (GitHub issue, relay or local queue). |
 
 `record` doesn't carry the documents' JSON Schemas in its definition, so
 conversations that never record pay nothing for them. Each is a resource,
@@ -150,17 +147,35 @@ warning): `search_skills`, `list_skills` and `list_themes` (`find_skills`),
 `get_skill` (`read_skill`), `check_skill_health` (`skill_health`),
 `record_run_trace`, `record_ui_event`, `record_recipe_signal` and
 `share_recipe` (`record`), `record_feedback` and `propose_improvement`
-(`suggest_fix`). `audit_hub` moved to `nuvel-mcp hub audit`, and
-`fence_value` was dropped. The server logs the first call to each old name.
+(`suggest_fix`, on stdio only: their old handlers write to the local feedback
+store). `install_skill`, `audit_hub` and `fence_value` are gone: hosts load
+skills from the server, and the server logs skills it leaves out. The server
+logs the first call to each old name.
+
+### Suggestions
+
+`suggest_fix` is how callers tell us a skill went wrong. Over HTTP a suggestion
+is the one caller free text the server keeps besides task results, so:
+
+- **Screened.** A field holding an email address, a URL, a phone number or a
+  number of six or more digits is refused, and the error names the field, never
+  its text. Fields are capped (2,000 characters for what went wrong and the fix).
+- **Operator only.** A caller can't read suggestions back; `skill_health`
+  gives it a count of its own, by severity. You read them with `nuvel-mcp
+  suggestions list [--skill NAME] [--days N] [--json]` (with the database
+  settings, or `--feedback-dir` for the files).
+- **Kept 90 days**, then deleted. Never logged, never relayed, never filed
+  anywhere automatically. The tenant is the OAuth `client_id`. Files live under
+  `<feedback-dir>/_suggestions/` (owner-only) or in the `suggestions` table.
 
 ### Tool definitions and results
 
 Every tool in `tools/list` has a `title`, the four behaviour annotations
 (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and an
 `outputSchema` (`src/nuvel_mcp/tool_meta.py`). `find_skills`, `read_skill`,
-`browse_skills` and `skill_health` are read-only; `install_skill` is the one
-destructive tool (it replaces an installed copy, after a backup); `record` only
-appends, and repeating a document's id changes nothing. Every result
+`browse_skills` and `skill_health` are read-only; `record` and `suggest_fix`
+only append (repeating a document's id changes nothing), and none is
+destructive. Every result
 carries `structuredContent` that matches the tool's output schema, and the same
 JSON as text for clients that read only `content`.
 
@@ -194,9 +209,9 @@ unchanged.
 ### Tasks
 
 The server declares Tasks (`io.modelcontextprotocol/tasks`) to 2026-07-28
-clients. No listed tool runs as a task today (the retired `audit_hub` still
-does, until it goes); the extension is in place for long-running tools and
-agents. A `tools/call` of such a tool from a client that declares the
+clients whenever it offers a tool that runs as a task. No shipped tool does
+today, so it isn't declared; the machinery is in place for long-running tools
+and agents. A `tools/call` of such a tool from a client that declares the
 extension on that request is answered with `resultType: "task"` and a task id;
 the client polls `tasks/get` (or listens with `subscriptions/listen` and
 `taskIds`) until it is `completed`, `failed` or `cancelled`, and may
@@ -281,10 +296,8 @@ per-client `connector_url` (`$NUVEL_MCP_PUBLIC_URL/mcp/k/<key>`) once; add
 `--expires-in DAYS` for a key that stops working after that long. To rotate a
 key, issue a new one, hand it out, then `client delete` the old client.
 
-Over HTTP the default tools are `find_skills`, `read_skill`, `browse_skills`,
-`record` and `skill_health`; `suggest_fix` and `install_skill` are exposed only
-when named in `--tools`. The tenant of each recorded document is the OAuth
-`client_id`.
+Over HTTP every tool is on by default; `--tools` narrows the set. The tenant
+of each recorded document and suggestion is the OAuth `client_id`.
 
 Two things answer without a token, so people and directories can find the
 server. The Server Card (the MCP server-card extension's format: name,
@@ -332,7 +345,6 @@ All are optional. Command-line flags, where they exist, take precedence.
 | `NUVEL_FEEDBACK_DIR` | `~/.nuvel/feedback` | Local feedback store (feedback, queued proposals, run traces, UI events, recipes); `--feedback-dir` overrides it. |
 | `NUVEL_FEEDBACK_URL` | unset | Relay URL that run traces, UI events, recipe signals and recipes are also sent to, and that `suggest_fix` uses when it cannot file a GitHub issue. |
 | `GITHUB_TOKEN` | unset | Lets `suggest_fix` file a GitHub issue. |
-| `NUVEL_SKILLS_INSTALL_DIR` | `~/.claude/skills` | Target directory for `install_skill`. |
 | `NUVEL_MCP_APP_NAME`, `NUVEL_MCP_USER_ID` | `nuvel-skills`, `default` | App name and user id for `--with-org-memory`. |
 | `NUVEL_MCP_DATABASE_URL` | unset | Postgres connection string; moves every store to Postgres. |
 | `NUVEL_MCP_DATABASE_SCHEMA` | `nuvel_mcp` | Postgres schema. |

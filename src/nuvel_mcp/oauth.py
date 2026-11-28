@@ -70,10 +70,9 @@ SCOPES = (SCOPE_READ, SCOPE_WRITE)
 READ_TOOLS = frozenset({
     "find_skills", "read_skill", "browse_skills", "skill_health",
     # Retired names, until they go.
-    "search_skills", "list_skills", "list_themes", "get_skill", "audit_hub",
-    "fence_value", "check_skill_health",
+    "search_skills", "list_skills", "list_themes", "get_skill", "check_skill_health",
 })
-WRITE_TOOLS = frozenset({"install_skill", "suggest_fix", "propose_improvement", "record_feedback"})
+WRITE_TOOLS = frozenset({"suggest_fix", "propose_improvement", "record_feedback"})
 
 ACCESS_TOKEN_TTL = 3600
 REFRESH_TOKEN_TTL = 30 * 24 * 3600

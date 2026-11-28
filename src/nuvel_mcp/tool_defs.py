@@ -1,6 +1,6 @@
 """The tools ``tools/list`` offers: names, descriptions and input schemas.
 
-Seven tools, each with one job (see docs/design/foundation.md, 5.7):
+Six tools, each with one job (see docs/design/foundation.md, 5.6):
 
 - ``find_skills``, ``read_skill``, ``browse_skills``: find and read the hub.
 - ``record``: every content-free document (run traces, page visits, recipe
@@ -9,8 +9,7 @@ Seven tools, each with one job (see docs/design/foundation.md, 5.7):
   to, not part of this definition, so a conversation that records nothing
   doesn't pay for them.
 - ``skill_health``: a skill's record.
-- ``install_skill`` and ``suggest_fix``: local only (they write to this
-  machine or take free text), never offered over HTTP by default.
+- ``suggest_fix``: what went wrong with a skill and how to fix it.
 
 The names they replaced still work for one release (``RETIRED_TOOLS``), unlisted.
 Titles, annotations and output schemas are in ``tool_meta.py``.
@@ -26,9 +25,7 @@ RETIRED_TOOLS = {
     "search_skills": "find_skills",
     "list_skills": "find_skills",
     "list_themes": "find_skills",
-    "audit_hub": "find_skills",  # now `nuvel-mcp hub audit`
     "get_skill": "read_skill",
-    "fence_value": "read_skill",  # dropped
     "check_skill_health": "skill_health",
     "record_run_trace": "record",
     "record_ui_event": "record",
@@ -37,6 +34,10 @@ RETIRED_TOOLS = {
     "record_feedback": "suggest_fix",
     "propose_improvement": "suggest_fix",
 }
+
+# Retired names whose old handlers write free text to the local feedback store
+# (or file issues): never over HTTP, where suggest_fix keeps suggestions apart.
+LOCAL_ONLY_RETIRED = frozenset({"record_feedback", "propose_improvement"})
 
 # What ``record`` accepts: the document's ``schema`` -> its packaged JSON Schema.
 RECORD_SCHEMAS = {
@@ -181,31 +182,9 @@ SKILL_HEALTH = {
 _REMOTE_SKILL_HEALTH = (
     "A skill's record before you rely on it: runs in the last 30 days by outcome, "
     "errors by step and error class, and the total, from the run traces recorded for "
-    "your tenant (and page visits for a page such as 'dashboard')."
+    "your tenant (and page visits for a page such as 'dashboard'), plus how many "
+    "suggestions you sent about it."
 )
-
-INSTALL_SKILL = {
-    "name": "install_skill",
-    "description": (
-        "Install a skill (SKILL.md and its files) into a local skills folder so your "
-        "harness loads it. Plan first: confirm=false (the default) writes nothing and "
-        "reports the destination, file count and action (install, update or noop). "
-        "Show the plan, then call with confirm=true. An existing copy is backed up to "
-        "'<dest>.backup' first; symlinked targets are refused."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "name": _SKILL_REF,
-            "target_dir": {"type": "string", "description": (
-                "Skills folder; the skill lands in <target_dir>/<name>/. Default "
-                "$NUVEL_SKILLS_INSTALL_DIR, then ~/.claude/skills.")},
-            "confirm": {"type": "boolean", "default": False,
-                        "description": "false = plan only; true = write files."},
-        },
-        "required": ["name"],
-    },
-}
 
 SUGGEST_FIX = {
     "name": "suggest_fix",
@@ -237,13 +216,23 @@ SUGGEST_FIX = {
 }
 
 
+_REMOTE_SUGGEST_FIX = (
+    "Report that a skill went wrong after you used it, and how to fix it: the "
+    "skill's maintainers read every report to improve it. Describe the skill's "
+    "problem (a missing step, an outdated command, a wrong assumption), never the "
+    "user's data: no names, emails, URLs, phone numbers or account numbers, which "
+    "are refused. You can't read reports back; skill_health counts them."
+)
+
+
 def definitions(remote: bool) -> list[dict]:
-    """Every tool's definition; ``remote`` words skill_health for HTTP, where
-    it reports runs only and needs 'plugin'."""
-    health = SKILL_HEALTH
+    """Every tool's definition; ``remote`` words skill_health and suggest_fix
+    for HTTP, where health reports runs (and needs 'plugin') and a suggestion
+    is kept for the operator."""
+    health, suggest = SKILL_HEALTH, SUGGEST_FIX
     if remote:
         schema = health["inputSchema"]
         health = {**health, "description": _REMOTE_SKILL_HEALTH,
                   "inputSchema": {**schema, "required": ["skill_name", "plugin"]}}
-    return [FIND_SKILLS, READ_SKILL, BROWSE_SKILLS, record_definition(), health,
-            INSTALL_SKILL, SUGGEST_FIX]
+        suggest = {**suggest, "description": _REMOTE_SUGGEST_FIX}
+    return [FIND_SKILLS, READ_SKILL, BROWSE_SKILLS, record_definition(), health, suggest]

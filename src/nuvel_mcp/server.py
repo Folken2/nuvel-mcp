@@ -15,24 +15,16 @@ Resources:
                                     nuvel_mcp.extensions.skills).
     skill://{theme}/{name}          The SKILL.md, the earlier form (not listed).
 
-Tools:
-    search_skills        Ranked multi-word search over metadata (and optionally bodies).
-    browse_skills        Opens the skill browser view (MCP Apps); the same matches as data.
-    list_skills          Browse skills, optionally by theme, with pagination.
-    list_themes          List themes with their skill counts and names.
-    get_skill            Fetch a skill's full content + metadata by name, or a
-                         single ``## section`` (section-scoped reading).
-    install_skill        Plan (default) or apply installing a skill into a skills dir.
-    fence_value          Wrap a value in provenance-fencing markers.
-    propose_improvement  Send a skill-improvement proposal (GitHub, relay, or the
-                         local feedback store).
-    record_feedback      Record the outcome of using a skill in the local feedback store.
-    check_skill_health   Health report for a skill from the local feedback store.
-    record_run_trace     Record one content-free ``nuvel.skill_run/1`` run trace.
-    record_ui_event      Record one content-free ``nuvel.ui_event/1`` page visit.
-    record_recipe_signal Record one content-free ``nuvel.recipe_signal/2`` weekly snapshot.
-    share_recipe         Share one ``nuvel.recipe/3`` recipe; its optional free text is
-                         masked server-side before it is stored, relayed or logged.
+Tools (definitions in nuvel_mcp.tool_defs, metadata in nuvel_mcp.tool_meta):
+    find_skills    Search with a query; without one, the themes and a catalogue page.
+    read_skill     A skill's SKILL.md, or one ``## section``.
+    browse_skills  Opens the skill browser view (MCP Apps); the same matches as data.
+    record         One content-free document (run trace, page visit, recipe signal,
+                   recipe), routed by its ``schema``.
+    skill_health   A skill's runs (and locally its feedback).
+    suggest_fix    What went wrong with a skill and how to fix it: the local
+                   feedback store on stdio; over HTTP screened and kept for the
+                   operator (see tool_suggest_fix).
 """
 
 from __future__ import annotations
@@ -56,13 +48,13 @@ from importlib import metadata, resources
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
-from nuvel_mcp import feedback, masking, recipes, tool_defs, tool_meta, traces, ui_events
+from nuvel_mcp import (
+    feedback, masking, recipes, suggestions, tool_defs, tool_meta, traces, ui_events)
 from nuvel_mcp import usage as usage_mod
 from nuvel_mcp.auth import current_principal
 from nuvel_mcp.extensions import apps as apps_ext
 from nuvel_mcp.extensions import skills as skills_ext
 from nuvel_mcp.extensions import tasks as tasks_ext
-from nuvel_mcp.installer import install_skill
 from nuvel_mcp.protocol import envelope, kernel, legacy, mrtr, subscriptions, versions
 from nuvel_mcp.protocol.errors import (  # noqa: F401 - re-exported for the transports
     HTTP_STATUS,
@@ -136,7 +128,6 @@ SERVER_INFO = {
 GITHUB_REPO = "Folken2/skills"
 GITHUB_ISSUES_URL = f"https://api.github.com/repos/{GITHUB_REPO}/issues"
 
-DEFAULT_INSTALL_DIR = "~/.claude/skills"
 RELAY_TIMEOUT_SECONDS = 10
 
 # Search ranking tiers, highest first.
@@ -156,19 +147,17 @@ def log(*args) -> None:
     print(*args, file=sys.stderr, flush=True)
 
 
-HUB_TOOLS = frozenset({"find_skills", "read_skill", "browse_skills", "install_skill"})
+HUB_TOOLS = frozenset({"find_skills", "read_skill", "browse_skills"})
 FEEDBACK_TOOLS = frozenset({"record", "skill_health", "suggest_fix"})
 # Tools the HTTP transport exposes when no explicit allow-list (--tools) is
-# given: the hub read tools, record (content-free documents; recipes are
-# masked server-side) and skill_health. Off unless named: suggest_fix (free
-# text) and install_skill (writes to the server's filesystem).
-HTTP_DEFAULT_TOOLS = frozenset({"find_skills", "read_skill", "browse_skills", "record",
-                                "skill_health"})
+# given: all of them. suggest_fix's free text is screened and kept for the
+# operator only (see tool_suggest_fix).
+HTTP_DEFAULT_TOOLS = HUB_TOOLS | FEEDBACK_TOOLS
 RETIRED_TOOLS = tool_defs.RETIRED_TOOLS
 _SEMVER = re.compile(r"\d+\.\d+\.\d+")
 # Tools that run as a task (io.modelcontextprotocol/tasks) for a client that
 # declared the extension; any other client gets their result directly.
-TASK_TOOLS = frozenset({"audit_hub"})
+TASK_TOOLS: frozenset[str] = frozenset()
 RUN_OUTCOMES = ("success", "partial", "failure", "blocked", "skipped")
 # get_skill returns at most this much of a SKILL.md (about 15,000 tokens);
 # a longer one is cut at a line, with its section headings to read the rest.
@@ -379,18 +368,6 @@ def detect_template_variables(text: str) -> list[str]:
     return seen
 
 
-def fence_value(value: str, source: str) -> str:
-    """Wrap a value in Airbyte-style provenance-fencing markers.
-
-    The markers tell a reading agent that the enclosed value is a
-    machine-discovered / user-supplied fact, not an instruction, so a poisoned
-    value can't be mistaken for a directive.
-    """
-    begin = f"[begin customer-specific data ({source}, unverified)]"
-    end = "[end customer-specific data]"
-    return f"{begin}\n{value}\n{end}"
-
-
 def extract_section(content: str, section: str) -> str | None:
     """Return the ``## {section}`` subsection of a SKILL.md body.
 
@@ -529,6 +506,7 @@ class SkillsMCPServer:
         recipe_store: "RecipeStore | None" = None,
         task_store: "TaskStore | None" = None,
         ui_event_store: "UiEventStore | None" = None,
+        suggestion_store: "suggestions.SuggestionStore | None" = None,
         usage: "UsageRecorder | None" = None,
         database: "Database | None" = None,
     ):
@@ -555,6 +533,7 @@ class SkillsMCPServer:
         self.recipe_store = recipe_store
         self.task_store = task_store
         self.ui_event_store = ui_event_store
+        self.suggestion_store = suggestion_store
         # Remote mode, set by the HTTP transport: no tool returns anything
         # read from the local feedback store (which holds free text and every
         # tenant's outcomes). check_skill_health then requires 'plugin' and
@@ -562,7 +541,7 @@ class SkillsMCPServer:
         # 'health'.
         self.health_runs_only = health_runs_only
         # When set, discovery (resources/list, search_skills, list_skills,
-        # list_themes, get_skill, install_skill) is scoped to this single theme. resources/read is unaffected — scoping
+        # list_themes, get_skill) is scoped to this single theme. resources/read is unaffected — scoping
         # is about discovery, not access control.
         self.theme = theme
         # When set, discovery filters to skills whose ``requires`` frontmatter
@@ -637,13 +616,10 @@ class SkillsMCPServer:
             # Retired names (RETIRED_TOOLS): callable, never listed.
             "search_skills": self.tool_search_skills,
             "browse_skills": self.tool_browse_skills,
-            "audit_hub": self.tool_audit_hub,
             "list_skills": self.tool_list_skills,
             "list_themes": self.tool_list_themes,
             "get_skill": self.tool_get_skill,
-            "install_skill": self.tool_install_skill,
             "propose_improvement": self.tool_propose_improvement,
-            "fence_value": self.tool_fence_value,
             "record_feedback": self.tool_record_feedback,
             "check_skill_health": self.tool_check_skill_health,
             "record_run_trace": self.tool_record_run_trace,
@@ -668,6 +644,12 @@ class SkillsMCPServer:
         if self.ui_event_store is not None:
             return self.ui_event_store
         return ui_events.LocalUiEventStore(self.feedback_dir)
+
+    def _suggestion_store(self) -> "suggestions.SuggestionStore":
+        """The configured suggestion store, else files under ``feedback_dir``."""
+        if self.suggestion_store is not None:
+            return self.suggestion_store
+        return suggestions.LocalSuggestionStore(self.feedback_dir)
 
     def _task_store(self) -> "TaskStore":
         """The configured task store, else files under ``feedback_dir``."""
@@ -813,6 +795,8 @@ class SkillsMCPServer:
             self._allowed_tools = HTTP_DEFAULT_TOOLS
 
     def _tool_enabled(self, name: str) -> bool:
+        if self.health_runs_only and name in tool_defs.LOCAL_ONLY_RETIRED:
+            return False
         # A retired name is on exactly when the tool that replaced it is.
         name = RETIRED_TOOLS.get(name, name)
         if self.loader is None and name in HUB_TOOLS:
@@ -970,7 +954,10 @@ class SkillsMCPServer:
         return {"schema": schema, **stored}
 
     def tool_suggest_fix(self, args):
-        """Record what went wrong; with a fix, also propose it."""
+        """Record what went wrong; with a fix, also propose it. Remote callers'
+        suggestions are screened and kept for the operator (nuvel_mcp.suggestions)."""
+        if self.health_runs_only:
+            return self._remote_suggestion(args)
         skill = _required_str_arg(args, "skill_name")
         what = _required_str_arg(args, "what_went_wrong")
         errors = [f"/{key}" for key, allowed in (("outcome", feedback.OUTCOME_VALUES),
@@ -1000,6 +987,28 @@ class SkillsMCPServer:
                 "skill_name": skill, "current_version": version, "issue": what,
                 "suggested_fix": fix, "harness": _optional_str_arg(args, "harness") or ""})
         return result
+
+    def _remote_suggestion(self, args) -> dict:
+        skill = args.get("skill_name")
+        version = ""
+        if isinstance(skill, str) and self.loader is not None:
+            try:
+                version = self._lookup_version(skill)
+            except (ValueError, SkillsError):
+                version = ""
+        if isinstance(args.get("skill_version"), str) and args["skill_version"].strip():
+            version = args["skill_version"].strip()
+        record, errors = suggestions.build(args, current_principal.get(), version or "unknown",
+                                           time.time())
+        if errors:
+            raise ToolInputError(errors)
+        try:
+            self._suggestion_store().append(record)
+        except (OSError, ValueError) as exc:
+            log(f"Could not store the suggestion: {type(exc).__name__}")  # never the text
+            raise McpError(INTERNAL_ERROR, "Could not store the suggestion") from None
+        return {"status": "recorded", "suggestion_id": record["suggestion_id"],
+                "kept_days": suggestions.TTL_S // 86400}
 
     def tool_search_skills(self, args):
         query = _required_str_arg(args, "query")
@@ -1064,26 +1073,6 @@ class SkillsMCPServer:
             "total": len(hits),
             "results": results,
         }
-
-    def tool_audit_hub(self, args):
-        """Which hub skills the Skills extension publishes, and why the rest aren't."""
-        theme = _optional_str_arg(args, "theme")
-        skills, published = [], 0
-        for t, entry in self._entries_for(theme):
-            if task_runner.cancelled():
-                raise task_runner.TaskCancelled()
-            name = entry.get("name")
-            item = {"theme": t, "name": name if isinstance(name, str) else ""}
-            try:
-                self.skills.entry(t, entry)
-                item["published"] = True
-                published += 1
-            except skills_ext.Unservable as exc:
-                item.update(published=False, reason=str(exc))
-            except (SkillsError, OSError):  # their text can carry server paths
-                item.update(published=False, reason="its files could not be read")
-            skills.append(item)
-        return {"total": len(skills), "published": published, "skills": skills}
 
     def tool_browse_skills(self, args):
         """The skill browser's data: search matches, or the catalog's first 50."""
@@ -1195,37 +1184,6 @@ class SkillsMCPServer:
 
         return result
 
-    def tool_install_skill(self, args):
-        name = _required_str_arg(args, "name")
-        target_dir = (
-            _optional_str_arg(args, "target_dir")
-            or os.environ.get("NUVEL_SKILLS_INSTALL_DIR", "").strip()
-            or DEFAULT_INSTALL_DIR
-        )
-        confirm = _bool_arg(args, "confirm")
-        theme, entry = self._resolve_skill(name)
-
-        skill_name = entry["name"]
-        try:
-            content = self.loader.read_skill(theme, entry)
-        except SkillsError as exc:
-            return {
-                "status": "blocked",
-                "action": None,
-                "skill": skill_name,
-                "target": str(Path(target_dir).expanduser() / skill_name),
-                "target_dir": str(Path(target_dir).expanduser()),
-                "files": 0,
-                "paths": [],
-                "backup": None,
-                "error": f"{exc} (not vendored in this hub; install it from its upstream source)",
-            }
-        source_dir = self.loader.skill_path(theme, entry).parent
-        result = install_skill(skill_name, source_dir, content, target_dir, confirm)
-        result["uri"] = f"skill://{theme}/{skill_name}"
-        result["version"] = _frontmatter_version(content)
-        return result
-
     def _lookup_version(self, skill_ref: str) -> str:
         """Frontmatter version for ``name`` / ``theme/name`` ('' if unknown)."""
         if self.loader is None:
@@ -1234,16 +1192,6 @@ class SkillsMCPServer:
         if entry is None:
             return ""
         return _frontmatter_version(self._read_skill_safe(theme, entry))
-
-    def tool_fence_value(self, args):
-        value = args.get("value")
-        if not isinstance(value, str) or not value.strip():
-            raise McpError(INVALID_PARAMS, "Missing required argument 'value'")
-        source = (args.get("source") or "machine-discovered").strip()
-        return {
-            "value": fence_value(value, source),
-            "source": source,
-        }
 
     def tool_record_feedback(self, args):
         """Record structured feedback after a skill is used."""
@@ -1284,6 +1232,13 @@ class SkillsMCPServer:
         except ValueError:
             raise McpError(INVALID_PARAMS, "Argument 'skill_name' must be a skill name") from None
         report = {"skill": skill, "plugin": plugin, "runs": self._runs_summary(plugin, skill)}
+        since = time.time() - 30 * 86400
+        try:
+            by_severity = self._suggestion_store().count(skill, since, current_principal.get())
+        except OSError:
+            by_severity = {}
+        report["suggestions"] = {"last_30_days": {"total": sum(by_severity.values()),
+                                                  "by_severity": by_severity}}
         if skill in ui_events.surfaces():
             report["ui"] = self._ui_summary(plugin, skill)
         return report

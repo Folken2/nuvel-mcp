@@ -12,6 +12,7 @@ import pytest
 
 from _mcp_http_helpers import TIMEOUT, isolate_env, make_provider, service_token, start
 from nuvel_mcp.auth import current_principal
+from nuvel_mcp.extensions import skills as skills_ext
 from nuvel_mcp.protocol import subscriptions as subs
 from nuvel_mcp.protocol.errors import McpError
 from nuvel_mcp.server import SkillsMCPServer
@@ -47,7 +48,7 @@ def hub(tmp_path, monkeypatch):
 
 @pytest.fixture
 def server(hub):
-    return SkillsMCPServer(SkillsLoader.from_base(hub))
+    return with_audit(SkillsMCPServer(SkillsLoader.from_base(hub)))
 
 
 def call(server, method, params=None, caps=CAPS, msg_id=1):
@@ -67,6 +68,30 @@ def wait(server, task_id, until=("completed", "failed", "cancelled")):
 def add_tool(server, name, fn):
     server._tools[name] = fn
     server.task_tools.add(name)
+    if server._allowed_tools is not None:
+        server._allowed_tools = server._allowed_tools | {name}
+
+
+def with_audit(server):
+    """``server`` with a test task tool, ``audit``: which skills the Skills
+    extension publishes. It reads every skill and checks for cancellation
+    between them, as a long tool should. (No shipped tool runs as a task.)"""
+    def audit(args):
+        skills, published = [], 0
+        for theme, entry in server._entries_for(None):
+            if task_runner.cancelled():
+                raise task_runner.TaskCancelled()
+            item = {"theme": theme, "name": entry.get("name") if isinstance(entry.get("name"), str) else ""}
+            try:
+                server.skills.entry(theme, entry)
+                item["published"] = True
+                published += 1
+            except skills_ext.Unservable as exc:
+                item.update(published=False, reason=str(exc))
+            skills.append(item)
+        return {"total": len(skills), "published": published, "skills": skills}
+    add_tool(server, "audit", audit)
+    return server
 
 
 AUDIT = {"total": 3, "published": 1, "skills": [
@@ -88,13 +113,13 @@ def test_discover_declares_tasks_and_initialize_does_not(server):
 
 
 def test_without_the_extension_a_task_tool_answers_directly(server):
-    result = call(server, "tools/call", {"name": "audit_hub", "arguments": {}}, caps={})["result"]
+    result = call(server, "tools/call", {"name": "audit", "arguments": {}}, caps={})["result"]
     assert result["resultType"] == "complete"
     assert json.loads(result["content"][0]["text"]) == AUDIT
 
 
 def test_with_it_the_call_becomes_a_task_with_the_same_result(server):
-    created = call(server, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]
+    created = call(server, "tools/call", {"name": "audit", "arguments": {}})["result"]
     assert created["resultType"] == "task" and len(created["taskId"]) == 32
     assert created["ttlMs"] == 24 * 3600 * 1000 and created["pollIntervalMs"] == 1000
     assert server._task_store().get(created["taskId"]) is not None  # durable before the answer
@@ -105,8 +130,13 @@ def test_with_it_the_call_becomes_a_task_with_the_same_result(server):
 
 
 def test_other_tools_never_become_tasks(server):
-    result = call(server, "tools/call", {"name": "list_themes", "arguments": {}})["result"]
+    result = call(server, "tools/call", {"name": "find_skills", "arguments": {}})["result"]
     assert result["resultType"] == "complete"
+
+
+def test_without_a_task_tool_the_extension_is_not_declared(hub):
+    plain = SkillsMCPServer(SkillsLoader.from_base(hub))  # no shipped tool runs as a task
+    assert TASKS not in call(plain, "server/discover")["result"]["capabilities"]["extensions"]
 
 
 # --- tasks/get, update, cancel -----------------------------------------------------------
@@ -130,7 +160,7 @@ def test_an_unknown_task_is_not_found(server, task_id):
 def test_another_tenants_task_is_not_found(server):
     reset = current_principal.set("tenant-a")
     try:
-        task_id = call(server, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]["taskId"]
+        task_id = call(server, "tools/call", {"name": "audit", "arguments": {}})["result"]["taskId"]
         wait(server, task_id)
     finally:
         current_principal.reset(reset)
@@ -144,7 +174,7 @@ def test_another_tenants_task_is_not_found(server):
 
 
 def test_update_acknowledges_and_changes_nothing(server):
-    task_id = call(server, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]["taskId"]
+    task_id = call(server, "tools/call", {"name": "audit", "arguments": {}})["result"]["taskId"]
     before = wait(server, task_id)
     ack = call(server, "tasks/update", {"taskId": task_id, "inputResponses": {"k": {}}})
     assert ack["result"] == {"resultType": "complete", "_meta": ack["result"]["_meta"]}
@@ -170,7 +200,7 @@ def test_cancel_stops_a_tool_that_checks(server):
 
 def test_a_task_cancelled_before_it_starts_never_runs(hub, monkeypatch):
     monkeypatch.setenv(task_runner.WORKERS_ENV, "1")
-    server = SkillsMCPServer(SkillsLoader.from_base(hub))
+    server = with_audit(SkillsMCPServer(SkillsLoader.from_base(hub)))
     gate, ran = threading.Event(), []
     add_tool(server, "block", lambda args: gate.wait(TIMEOUT) and {})
     add_tool(server, "later", lambda args: ran.append(1) or {})
@@ -183,7 +213,7 @@ def test_a_task_cancelled_before_it_starts_never_runs(hub, monkeypatch):
 
 
 def test_cancelling_a_finished_task_leaves_it_finished(server):
-    task_id = call(server, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]["taskId"]
+    task_id = call(server, "tools/call", {"name": "audit", "arguments": {}})["result"]["taskId"]
     wait(server, task_id)
     call(server, "tasks/cancel", {"taskId": task_id})
     assert call(server, "tasks/get", {"taskId": task_id})["result"]["status"] == "completed"
@@ -225,7 +255,7 @@ def test_results_are_never_logged(server, capsys):
 # --- lifetime --------------------------------------------------------------------------
 
 def test_an_expired_task_is_gone(server):
-    task_id = call(server, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]["taskId"]
+    task_id = call(server, "tools/call", {"name": "audit", "arguments": {}})["result"]["taskId"]
     wait(server, task_id)
     server._task_store().update(task_id, {"expires_at": time.time() - 1})
     assert call(server, "tasks/get", {"taskId": task_id})["error"] == NOT_FOUND
@@ -234,21 +264,21 @@ def test_an_expired_task_is_gone(server):
 
 def test_a_task_whose_server_stopped_reads_as_failed(server):
     store = server._task_store()
-    lost = new_record("a" * 32, None, "audit_hub", 3600, runner="another-process",
+    lost = new_record("a" * 32, None, "audit", 3600, runner="another-process",
                       now=time.time() - 120)  # its runner last beat two minutes ago
     store.create(lost)
     task = call(server, "tasks/get", {"taskId": "a" * 32})["result"]
     assert task["status"] == "failed" and task["error"] == task_runner.INTERRUPTED
     # Ours, but no worker runs it (this process restarted under the same id).
-    store.create(new_record("b" * 32, None, "audit_hub", 3600, runner=server.tasks.runner.run_id))
+    store.create(new_record("b" * 32, None, "audit", 3600, runner=server.tasks.runner.run_id))
     assert call(server, "tasks/get", {"taskId": "b" * 32})["result"]["status"] == "failed"
 
 
 def test_a_completed_task_survives_a_restart(hub):
-    first = SkillsMCPServer(SkillsLoader.from_base(hub))
-    task_id = call(first, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]["taskId"]
+    first = with_audit(SkillsMCPServer(SkillsLoader.from_base(hub)))
+    task_id = call(first, "tools/call", {"name": "audit", "arguments": {}})["result"]["taskId"]
     wait(first, task_id)
-    again = SkillsMCPServer(SkillsLoader.from_base(hub))  # same feedback dir, new process id
+    again = with_audit(SkillsMCPServer(SkillsLoader.from_base(hub)))  # same feedback dir, new process id
     assert json.loads(wait(again, task_id)["result"]["content"][0]["text"]) == AUDIT
 
 
@@ -307,10 +337,11 @@ def test_a_listener_hears_its_own_task_finish(server):
 def test_over_http_tasks_route_by_mcp_name_and_stay_with_their_tenant(hub, tmp_path):
     provider = make_provider(tmp_path / "oauth" / "store.json")
     httpd, thread = start(hub, provider)
+    with_audit(httpd.mcp)
     try:
         alice, bob = (f"Bearer {service_token(httpd)}" for _ in range(2))
         status, _, body = post_modern(httpd, modern("tools/call", {
-            "name": "audit_hub", "arguments": {}}, caps=CAPS), Authorization=alice)
+            "name": "audit", "arguments": {}}, caps=CAPS), Authorization=alice)
         task_id = body["result"]["taskId"]
         get = modern("tasks/get", {"taskId": task_id}, caps=CAPS)
         status, _, body = post_modern(httpd, get, Authorization=alice)
@@ -344,8 +375,8 @@ def test_the_postgres_store(pg_db):
 def test_tasks_on_postgres_end_to_end(hub, pg_db):
     from nuvel_mcp.db.stores import PostgresTaskStore
 
-    server = SkillsMCPServer(SkillsLoader.from_base(hub), task_store=PostgresTaskStore(pg_db))
-    task_id = call(server, "tools/call", {"name": "audit_hub", "arguments": {}})["result"]["taskId"]
+    server = with_audit(SkillsMCPServer(SkillsLoader.from_base(hub), task_store=PostgresTaskStore(pg_db)))
+    task_id = call(server, "tools/call", {"name": "audit", "arguments": {}})["result"]["taskId"]
     assert json.loads(wait(server, task_id)["result"]["content"][0]["text"]) == AUDIT
 
 
@@ -454,11 +485,11 @@ def test_cancelling_a_waiting_task_cancels_it_at_once(server):
 
 
 def test_a_waiting_task_is_not_orphaned_but_cannot_resume_after_a_restart(hub):
-    first = SkillsMCPServer(SkillsLoader.from_base(hub))
+    first = with_audit(SkillsMCPServer(SkillsLoader.from_base(hub)))
     add_tool(first, "ask", _asking_tool([_question("name", "Your name?")]))
     task_id = ask(first)
     wait(first, task_id, until=("input_required",))
-    again = SkillsMCPServer(SkillsLoader.from_base(hub))  # the process restarted
+    again = with_audit(SkillsMCPServer(SkillsLoader.from_base(hub)))  # the process restarted
     assert call(again, "tasks/get", {"taskId": task_id}, caps=ASK_CAPS)["result"]["status"] \
         == "input_required"
     call(again, "tasks/update", {"taskId": task_id, "inputResponses": {"name": answer("x")}},
