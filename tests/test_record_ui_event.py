@@ -40,18 +40,13 @@ def health(s, **args):
     return json.loads(res["content"][0]["text"])
 
 
-def test_listed_and_exposed_over_http(tmp_path):
-    assert "record_ui_event" in FEEDBACK_TOOLS and "record_ui_event" in HTTP_DEFAULT_TOOLS
+def test_record_takes_both_ui_event_versions(tmp_path):
+    assert "record" in FEEDBACK_TOOLS and "record" in HTTP_DEFAULT_TOOLS
     s = SkillsMCPServer(None, feedback_dir=tmp_path)
-    tool = {t["name"]: t for t in s.handle_tools_list({})["tools"]}["record_ui_event"]
+    tool = {t["name"]: t for t in s.handle_tools_list({})["tools"]}["record"]
     assert "user content" in tool["description"] and "duplicate" in tool["description"]
-    assert tool["inputSchema"]["required"] == ["event"]
-    versions = tool["inputSchema"]["properties"]["event"]["oneOf"]
-    assert [v["properties"]["schema"]["const"] for v in versions] == [
-        "nuvel.ui_event/1", "nuvel.ui_event/2"]
-    for event_schema in versions:
-        assert event_schema["additionalProperties"] is False
-        assert "first_action_s" not in event_schema["required"]
+    schemas = tool["inputSchema"]["properties"]["document"]["properties"]["schema"]["enum"]
+    assert {"nuvel.ui_event/1", "nuvel.ui_event/2"} <= set(schemas)
 
 
 def test_records_valid_event(tmp_path, example):
@@ -203,7 +198,7 @@ def test_remote_health_is_scoped_to_the_caller(tmp_path, example):
         body = health(s, skill_name="dashboard", plugin="chief-of-staff")
     finally:
         current_principal.reset(token)
-    assert set(body) == {"skill", "plugin", "runs", "ui"}
+    assert set(body) == {"skill", "plugin", "runs", "ui", "suggestions"}
     assert body["ui"]["last_30_days"]["visits"] == 1
     assert body["ui"]["last_30_days"]["events"]["view.today"] == 3
 

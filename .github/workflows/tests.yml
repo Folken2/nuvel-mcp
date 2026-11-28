@@ -122,7 +122,7 @@ jobs:
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
             | timeout 30 venv/bin/nuvel-mcp serve > out.jsonl
           grep -q '"serverInfo"' out.jsonl
-          grep -q '"record_feedback"' out.jsonl
+          grep -q '"suggest_fix"' out.jsonl
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
             | timeout 30 venv/bin/nuvel-mcp serve > discover.jsonl

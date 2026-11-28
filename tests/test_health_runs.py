@@ -156,9 +156,9 @@ def test_invalid_plugin_rejected_without_echo(tmp_path):
 def test_schema_lists_plugin(tmp_path):
     s = SkillsMCPServer(None, feedback_dir=tmp_path)
     tools = {t["name"]: t for t in s.handle_tools_list({})["tools"]}
-    props = tools["check_skill_health"]["inputSchema"]["properties"]
+    props = tools["skill_health"]["inputSchema"]["properties"]
     assert "plugin" in props
-    assert tools["check_skill_health"]["inputSchema"]["required"] == ["skill_name"]
+    assert tools["skill_health"]["inputSchema"]["required"] == ["skill_name"]
 
 
 # --- relay failure logging never carries the URL or its credentials ----------
@@ -215,8 +215,8 @@ def test_propose_relay_failure_never_logs_password(tmp_path, monkeypatch, capsys
 def test_remote_mode_schema_requires_plugin(tmp_path):
     s = SkillsMCPServer(None, feedback_dir=tmp_path, health_runs_only=True)
     tools = {t["name"]: t for t in s.handle_tools_list({})["tools"]}
-    assert set(tools["check_skill_health"]["inputSchema"]["required"]) == {"skill_name", "plugin"}
+    assert set(tools["skill_health"]["inputSchema"]["required"]) == {"skill_name", "plugin"}
     # The stdio definition is untouched by a remote-mode server.
     local = SkillsMCPServer(None, feedback_dir=tmp_path)
     tools = {t["name"]: t for t in local.handle_tools_list({})["tools"]}
-    assert tools["check_skill_health"]["inputSchema"]["required"] == ["skill_name"]
+    assert tools["skill_health"]["inputSchema"]["required"] == ["skill_name"]

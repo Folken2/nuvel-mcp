@@ -41,8 +41,7 @@ def test_discover_names_modern_versions_capabilities_and_identity(server):
     assert result["capabilities"] == {
         "resources": {"listChanged": True, "subscribe": True}, "tools": {},
         "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": True},
-                       "io.modelcontextprotocol/ui": {},
-                       "io.modelcontextprotocol/tasks": {}}}
+                       "io.modelcontextprotocol/ui": {}}}
     assert result["_meta"][SERVER_INFO_KEY]["name"] == SERVER_INFO["name"]
     assert result["ttlMs"] > 0 and result["cacheScope"] == "private"
 
@@ -50,7 +49,7 @@ def test_discover_names_modern_versions_capabilities_and_identity(server):
 def test_tools_list_is_stamped_cacheable_and_sorted(server):
     result = server.dispatch(modern("tools/list"))["result"]
     names = [tool["name"] for tool in result["tools"]]
-    assert names == sorted(names) and "search_skills" in names
+    assert names == sorted(names) and "find_skills" in names
     assert (result["resultType"], result["cacheScope"]) == ("complete", "private")
     assert isinstance(result["ttlMs"], int)
 

@@ -95,11 +95,12 @@ def _ms(value):
     return None if value is None else round(float(value), 1)
 
 
-def build_report(db, days: int, known_tools) -> dict:
+def build_report(db, days: int, known_tools, renamed: dict | None = None) -> dict:
     """The usage report for the last *days* days, as plain JSON-able data.
 
     *known_tools* is the server's tool list; ``tools_never_called`` is the part
-    of it with no ``tools/call`` in the window.
+    of it with no ``tools/call`` in the window. *renamed* maps an old tool name
+    to the one that replaced it, so a call by the old name counts for the new.
     """
     t = db.table
     usage = f"{t('usage_events')} WHERE at >= %(since)s"
@@ -166,7 +167,7 @@ def build_report(db, days: int, known_tools) -> dict:
         top_errors.setdefault(tool, [])
         if len(top_errors[tool]) < 3:
             top_errors[tool].append({"error": error, "count": count})
-    called = {row[0] for row in tools}
+    called = {(renamed or {}).get(row[0], row[0]) for row in tools}
     by_category: dict = {}
     for category, status, count, _, _ in recipes:
         by_category.setdefault(category, {})[status] = count

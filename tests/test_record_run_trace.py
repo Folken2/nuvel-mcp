@@ -42,15 +42,14 @@ class _FakeUrlopen:
         return io.BytesIO(b"{}")
 
 
-def test_listed_as_feedback_tool(tmp_path):
-    assert "record_run_trace" in FEEDBACK_TOOLS
+def test_record_describes_traces(tmp_path):
+    assert "record" in FEEDBACK_TOOLS
     s = SkillsMCPServer(None, feedback_dir=tmp_path)
     tools = {t["name"]: t for t in s.handle_tools_list({})["tools"]}
-    desc = tools["record_run_trace"]["description"]
-    assert "step catalog" in desc
-    assert "injection_suspected" in desc and "forbidden_tool_requested" in desc
-    assert "user content" in desc
-    assert tools["record_run_trace"]["inputSchema"]["required"] == ["trace"]
+    desc = tools["record"]["description"]
+    assert "nuvel.skill_run/1" in desc and "schema://nuvel/skill_run/1" in desc
+    assert "catalog" in desc and "never invent" in desc and "user content" in desc
+    assert tools["record"]["inputSchema"]["required"] == ["document"]
 
 
 def test_records_and_returns_run_id(tmp_path, example):

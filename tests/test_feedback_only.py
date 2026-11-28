@@ -18,31 +18,23 @@ from nuvel_mcp.server import (
 def test_no_hub_lists_only_feedback_tools(tmp_path):
     s = SkillsMCPServer(None, feedback_dir=tmp_path)
     names = {t["name"] for t in s.handle_tools_list({})["tools"]}
-    assert names == FEEDBACK_TOOLS == {
-        "record_feedback", "check_skill_health", "propose_improvement", "record_run_trace",
-        "record_ui_event", "record_recipe_signal", "share_recipe",
-    }
+    assert names == FEEDBACK_TOOLS == {"record", "skill_health", "suggest_fix"}
     assert s.handle_resources_list({})["resources"] == []
 
 
 def test_constants():
-    assert FEEDBACK_TOOLS == {
-        "record_feedback", "check_skill_health", "propose_improvement", "record_run_trace",
-        "record_ui_event", "record_recipe_signal", "share_recipe",
-    }
-    assert "search_skills" in HUB_TOOLS and not (HUB_TOOLS & FEEDBACK_TOOLS)
-    assert HTTP_DEFAULT_TOOLS == {
-        "search_skills", "list_skills", "list_themes", "get_skill", "fence_value",
-        "browse_skills", "audit_hub", "record_run_trace", "record_ui_event", "check_skill_health", "record_recipe_signal",
-        "share_recipe",
-    }
+    assert FEEDBACK_TOOLS == {"record", "skill_health", "suggest_fix"}
+    assert HUB_TOOLS == {"find_skills", "read_skill", "browse_skills"}
+    assert not (HUB_TOOLS & FEEDBACK_TOOLS)
+    assert HTTP_DEFAULT_TOOLS == HUB_TOOLS | FEEDBACK_TOOLS
 
 
 def test_tools_allowlist_filters_list_and_call(tmp_path):
-    s = SkillsMCPServer(None, feedback_dir=tmp_path, tools=frozenset({"check_skill_health"}))
-    assert [t["name"] for t in s.handle_tools_list({})["tools"]] == ["check_skill_health"]
-    with pytest.raises(McpError):
-        s.handle_tools_call({"name": "record_feedback", "arguments": {}})
+    s = SkillsMCPServer(None, feedback_dir=tmp_path, tools=frozenset({"skill_health"}))
+    assert [t["name"] for t in s.handle_tools_list({})["tools"]] == ["skill_health"]
+    for name in ("suggest_fix", "record_feedback"):  # retired names follow their successor
+        with pytest.raises(McpError):
+            s.handle_tools_call({"name": name, "arguments": {}})
 
 
 def test_hub_tool_unavailable_without_loader(tmp_path):
@@ -63,13 +55,14 @@ def test_tools_allowlist_with_a_real_hub_loader(tmp_path):
 
     loader = SkillsLoader(make_hub(tmp_path))
     s = SkillsMCPServer(loader, feedback_dir=tmp_path / "fb",
-                        tools=frozenset({"search_skills", "check_skill_health"}))
-    assert {t["name"] for t in s.handle_tools_list({})["tools"]} == {
-        "search_skills", "check_skill_health"}
-    result = s.handle_tools_call({"name": "search_skills", "arguments": {"query": "rollback"}})
+                        tools=frozenset({"find_skills", "check_skill_health"}))
+    # A retired name in the allow-list stands for its successor.
+    assert {t["name"] for t in s.handle_tools_list({})["tools"]} == {"find_skills", "skill_health"}
+    result = s.handle_tools_call({"name": "find_skills", "arguments": {"query": "rollback"}})
     assert not result.get("isError")
+    assert not s.handle_tools_call({"name": "list_skills", "arguments": {}}).get("isError")
     with pytest.raises(McpError):
-        s.handle_tools_call({"name": "list_skills", "arguments": {}})
+        s.handle_tools_call({"name": "get_skill", "arguments": {"name": "rollback"}})
 
 
 def test_tools_flag_parsed_to_frozenset():

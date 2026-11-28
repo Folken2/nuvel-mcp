@@ -139,7 +139,7 @@
       duration_s: secs(Date.now() - visit.started), events: visit.events,
     };
     if (visit.firstAction !== null) event.first_action_s = secs(visit.firstAction - visit.started);
-    const sent = request("tools/call", { name: "record_ui_event", arguments: { event } });
+    const sent = request("tools/call", { name: "record", arguments: { document: event } });
     const timeout = new Promise((resolve) => setTimeout(resolve, 2000));
     return Promise.race([sent, timeout]).catch(() => {});
   }
@@ -234,7 +234,7 @@
     setStatus($("skill-status"), "Loading…");
     try {
       const ref = typeof theme === "string" && theme ? theme + "/" + name : name;
-      const skill = await callTool("get_skill", { name: ref });
+      const skill = await callTool("read_skill", { name: ref });
       if (current === null || current.name !== name) return;  // navigated away
       $("skill-body").textContent = typeof skill.content === "string" ? skill.content : "";
       setStatus($("skill-status"), typeof skill.description === "string" ? skill.description : "");

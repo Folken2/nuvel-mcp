@@ -92,7 +92,7 @@ def test_key_path_initializes_and_lists_tools(launch, store_path, mode):
     init_status, list_status, body = key_session(Client(httpd), key)
     assert (init_status, list_status) == (200, 200)
     names = {t["name"] for t in json.loads(body)["result"]["tools"]}
-    assert "search_skills" in names and "install_skill" not in names  # default HTTP set
+    assert "find_skills" in names and "install_skill" not in names  # default HTTP set
 
 
 def test_key_principal_is_the_client_tenant(httpd):

@@ -365,22 +365,6 @@ class TestAirbyteFeatures(unittest.TestCase):
             {"fiscal_year_summary", "api_key"},
         )
 
-    def test_fence_value(self):
-        result = self._tool(
-            "fence_value",
-            {"value": "ACV in Incremental_ACV__c", "source": "machine-discovered"},
-        )
-        self.assertEqual(
-            result["value"],
-            "[begin customer-specific data (machine-discovered, unverified)]\n"
-            "ACV in Incremental_ACV__c\n"
-            "[end customer-specific data]",
-        )
-
-    def test_fence_value_default_source(self):
-        result = self._tool("fence_value", {"value": "x"})
-        self.assertIn("machine-discovered", result["value"])
-
     def test_require_filter(self):
         gated = SkillsMCPServer(
             SkillsLoader(self.skills),

@@ -38,9 +38,7 @@ INIT = {
     "params": {"protocolVersion": "2025-03-26", "capabilities": {},
                "clientInfo": {"name": "pytest", "version": "0"}},
 }
-TOOLS = ("search_skills", "list_skills", "list_themes", "get_skill", "install_skill",
-         "fence_value", "propose_improvement", "record_feedback", "check_skill_health",
-         "record_run_trace")
+TOOLS = ("find_skills", "read_skill", "browse_skills", "record", "skill_health", "suggest_fix")
 
 # Env that must not leak in from the developer's shell.
 ISOLATED_VARS = (

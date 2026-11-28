@@ -21,7 +21,7 @@ before it is built.
   serves one deployment.
 - Skills are resources at `skill://{theme}/{name}` (`text/markdown`), and the hub tools
   (`search_skills`, `list_skills`, `list_themes`, `get_skill`, `install_skill`,
-  `fence_value`) wrap the same index.
+  `fence_value`; six tools since 5.6) wrap the same index.
 - The feedback tools record content-free run traces, UI events and recipes, and each has
   a versioned JSON Schema. The stores are files or Postgres.
 - The server is also its own OAuth 2.1 authorization server: dynamic registration,
@@ -210,10 +210,38 @@ version can't be named in a request envelope, and a legacy client opens with
   the same JSON as text. Hosts use the annotations to decide what needs confirmation,
   and directory reviews and graders check all three. `tests/test_tool_meta.py` validates
   real results of every tool with `jsonschema`, so a schema can't drift from its handler.
-- A result has a size budget: `get_skill` stops at 60,000 characters at a line and
+- A result has a size budget: `read_skill` stops at 60,000 characters at a line and
   lists the sections to read the rest by. The list tools already stop at 50 items.
 
-### 5.6 Discovery without a session
+### 5.6 The tool set
+
+Six tools, one job each (`tool_defs.py`), all on by default: `find_skills`, `read_skill`
+and `browse_skills` to find and read; `record` for every content-free document;
+`skill_health`; and `suggest_fix`, how callers tell us a skill went wrong. The fifteen
+before them overlapped (four ways to find a skill), carried operator work (`audit_hub`:
+the server already logs the skills it leaves out), a string helper (`fence_value`), an
+installer hosts no longer need (`install_skill`: they load skills from the server), and
+put four full document schemas in every `tools/list`: 25.6 KB over HTTP, now 12.7 KB.
+
+- **One `record`.** The document's `schema` field routes it to the same validation,
+  masking and store as before. The schemas are resources (`schema://nuvel/...`), and a
+  rejected document returns its schema, because most hosts never let the model read a
+  resource. The skills that ask for a document already give its fields.
+- **`suggest_fix` over HTTP** keeps the caller's text, the second store of user content
+  after task results (AGENTS.md). It is screened (emails, URLs, phone numbers and long
+  numbers refused by field), kept 90 days, readable by the operator only (`nuvel-mcp
+  suggestions list`), counted for its sender in `skill_health`, and never logged,
+  relayed or filed. On stdio it keeps the local feedback store and the proposal path.
+- **Retired names** answer for one release as the tool that replaced it, unlisted, in
+  calls, allow-lists, OAuth scopes and the usage report; the first call to each is
+  logged. `record_feedback` and `propose_improvement` answer on stdio only: their old
+  handlers write the local feedback store. Then they go.
+- No shipped tool runs as a task now, so the tasks extension is declared only when one
+  does; it stays for long-running tools and agents (6.3, 6.4).
+- A new tool has to do something none of the six does. Prefer a parameter on an
+  existing one.
+
+### 5.7 Discovery without a session
 
 The Server Card (the experimental server-card extension; SEP-2127 is final, its wire
 format is still marked experimental) is served at `<endpoint>/server-card`, the path
@@ -324,7 +352,7 @@ The hub already is what the Skills extension (SEP-2640, beta) describes: a direc
   its template variables and org-memory resolution; that is ours, not part of the
   extension.
 - **Security.** Hosts treat skill content as untrusted, and so do we. The skills
-  extension doesn't change what a hub may contain. `install_skill` stays off over HTTP.
+  extension doesn't change what a hub may contain.
 
 ### 6.2 Apps: `io.modelcontextprotocol/ui`
 
@@ -368,7 +396,7 @@ render them, among others.
 Tasks (SEP-2663) moved out of core into an extension. They are how a call outlives its
 HTTP request, and so how a background agent is reached.
 
-- **When.** A tool that may run long is listed in `TASK_TOOLS` (today `audit_hub`). When
+- **When.** A tool that may run long is listed in `TASK_TOOLS` (none since 5.6; `audit_hub` was the first). When
   the client has declared the extension on the request, the kernel answers `tools/call`
   with `resultType: "task"`: `taskId`, `status: "working"`, `ttlMs` and `pollIntervalMs`.
   When the client hasn't, the tool runs in the request: no tool here requires a task, so
@@ -405,7 +433,7 @@ HTTP request, and so how a background agent is reached.
   process doesn't run it, or another one has been silent for three heartbeats) reads as
   `failed` with "the task was interrupted", never as working forever. Finished tasks
   survive a restart, from files or Postgres. Cancellation is cooperative: a queued task
-  never starts, and `audit_hub` checks between skills.
+  never starts, and a running one checks between its steps.
 
 ### 6.4 Executors and agents
 
@@ -501,7 +529,7 @@ Each phase is a release and keeps every earlier client working.
 | **1. Skills** | `extensions/skills.py`, new URIs and alias, manifests with digests, directory reads, `resources/updated`. | A client that declares the extension can list, get and read every hub skill and verify each digest. The hub tools behave as before. |
 | **2. Apps** | `extensions/apps.py`, the skill browser view, app-only tools, `ui_event` surface. | The view renders in an MCP Apps host and degrades to text in one without. Then remove the 2024-11-05 HTTP+SSE transport. |
 | **3. Tasks** | `extensions/tasks.py`, the task store and migration, the `inline` executor, `subscriptions/listen` task notifications. | A long tool returns a task, survives a server restart when on Postgres, and is cancellable. A client without the extension still gets a result. |
-| **4. Agents and plugins** | The `remote` executor and `/tasks/<id>/events`, `--plugins-dir`, `extensions/plugins.py`, plugin scopes. (The Server Card shipped early: 5.6.) | A plugin from a plugin repository mounts and serves its skills and a view, and an agent tool runs on a generated agent runtime as a task. |
+| **4. Agents and plugins** | The `remote` executor and `/tasks/<id>/events`, `--plugins-dir`, `extensions/plugins.py`, plugin scopes. (The Server Card shipped early: 5.7.) | A plugin from a plugin repository mounts and serves its skills and a view, and an agent tool runs on a generated agent runtime as a task. |
 
 Moves of existing code into `transports/` and `extensions/` happen in their own PRs,
 apart from behaviour changes, as for the agent packages.

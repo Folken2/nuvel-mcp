@@ -42,9 +42,8 @@ def add_serve_arguments(parser: argparse.ArgumentParser) -> None:
         type=_parse_tools,
         metavar="A,B",
         help="Comma-separated allow-list of tool names to expose. Default: every "
-             "tool on stdio; over HTTP the hub read tools plus record_run_trace "
-             "and check_skill_health (record_feedback, propose_improvement and "
-             "install_skill only when named here).",
+             "tool (find_skills, read_skill, browse_skills, record, skill_health, "
+             "suggest_fix).",
     )
     parser.add_argument(
         "--theme",
@@ -188,6 +187,20 @@ def add_oauth_commands(subparsers: argparse._SubParsersAction) -> None:
     p_revoke.set_defaults(func=_cmd_token_revoke)
 
 
+def _renamed_tools(tools: frozenset[str] | None) -> frozenset[str] | None:
+    """``--tools`` with retired names replaced by the tools that replaced them."""
+    from nuvel_mcp.server import RETIRED_TOOLS
+
+    if tools is None:
+        return None
+    retired = sorted(tools & RETIRED_TOOLS.keys())
+    if retired:
+        print("Warning: --tools: retired tool name(s) "
+              + ", ".join(f"{old} (now {RETIRED_TOOLS[old]})" for old in retired)
+              + "; the old names stop working in the next release.", file=sys.stderr)
+    return frozenset(RETIRED_TOOLS.get(name, name) for name in tools)
+
+
 def _check_tools(tools: frozenset[str] | None) -> bool:
     """Warn about unknown ``--tools`` names; False when none is a real tool."""
     from nuvel_mcp.server import FEEDBACK_TOOLS, HUB_TOOLS
@@ -290,6 +303,7 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
     from nuvel_mcp.recipes import load_recipe_store
     from nuvel_mcp.traces import load_trace_store
 
+    args.tools = _renamed_tools(args.tools)
     if not _check_tools(args.tools):
         return 2
 
@@ -314,8 +328,8 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
     usage = None
     if db is not None:
         from nuvel_mcp.db.stores import (
-            PostgresRecipeStore, PostgresTaskStore, PostgresTraceStore, PostgresUiEventStore,
-            PostgresUsageStore)
+            PostgresRecipeStore, PostgresSuggestionStore, PostgresTaskStore, PostgresTraceStore,
+            PostgresUiEventStore, PostgresUsageStore)
         from nuvel_mcp.usage import UsageRecorder
 
         cleanup.callback(db.close)
@@ -324,7 +338,7 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
             cleanup.callback(usage.close)  # LIFO: flushed before the pool closes
     else:
         PostgresRecipeStore = PostgresTraceStore = PostgresUiEventStore = None
-        PostgresTaskStore = None
+        PostgresTaskStore = PostgresSuggestionStore = None
     country_lookup, error = _country_lookup(usage)
     if error:
         print(f"Error: {error}", file=sys.stderr)
@@ -365,6 +379,8 @@ def _run_serve(args: argparse.Namespace, cleanup: ExitStack) -> int:
             recipe_store=recipe_store,
             ui_event_store=ui_event_store,
             task_store=PostgresTaskStore(db) if PostgresTaskStore is not None else None,
+            suggestion_store=(PostgresSuggestionStore(db) if PostgresSuggestionStore is not None
+                              else None),
             usage=usage,
             database=db,
         )
@@ -889,14 +905,67 @@ def _clip(value, width: int = 24):
 @_database_command
 def _cmd_report(args: argparse.Namespace, db) -> int:
     from nuvel_mcp.insights import build_report, format_report
-    from nuvel_mcp.server import FEEDBACK_TOOLS, HUB_TOOLS
+    from nuvel_mcp.server import FEEDBACK_TOOLS, HUB_TOOLS, RETIRED_TOOLS
 
     if not 1 <= args.days <= 366:
         print("Error: --days must be between 1 and 366.", file=sys.stderr)
         return 2
     db.migrate()
-    report = build_report(db, args.days, HUB_TOOLS | FEEDBACK_TOOLS)
+    report = build_report(db, args.days, HUB_TOOLS | FEEDBACK_TOOLS, RETIRED_TOOLS)
     print(json.dumps(report, indent=2) if args.json else format_report(report))
+    return 0
+
+
+def add_suggestion_commands(subparsers) -> None:
+    p_sug = subparsers.add_parser(
+        "suggestions", help="Read the skill suggestions remote callers sent (suggest_fix).")
+    sug_sub = p_sug.add_subparsers(dest="suggestions_command", required=True)
+    p_list = sug_sub.add_parser("list", help="Suggestions from the last --days days, oldest first.")
+    p_list.add_argument("--skill", default=None, help="Only this skill.")
+    p_list.add_argument("--days", type=int, default=30, help="How far back (1 to 90, default 30).")
+    p_list.add_argument("--json", action="store_true", help="Print them as JSON.")
+    p_list.add_argument("--feedback-dir", default=None,
+                        help="Without a database: the server's feedback directory.")
+    p_list.set_defaults(func=_cmd_suggestions_list)
+
+
+def _cmd_suggestions_list(args: argparse.Namespace) -> int:
+    import time
+
+    from nuvel_mcp.feedback import resolve_feedback_dir
+    from nuvel_mcp.insights import printable
+    from nuvel_mcp.suggestions import LocalSuggestionStore
+
+    if not 1 <= args.days <= 90:
+        print("Error: --days must be between 1 and 90.", file=sys.stderr)
+        return 2
+    db, error = _open_database()
+    if error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+    if db is not None:
+        from nuvel_mcp.db.stores import PostgresSuggestionStore
+
+        store = PostgresSuggestionStore(db)
+    else:
+        store = LocalSuggestionStore(resolve_feedback_dir(args.feedback_dir))
+    try:
+        found = store.list(time.time() - args.days * 86400, args.skill)
+    finally:
+        if db is not None:
+            db.close()
+    if args.json:
+        print(json.dumps(found, indent=2, ensure_ascii=False))
+        return 0
+    for record in found:
+        when = time.strftime("%Y-%m-%d", time.gmtime(record["created_at"]))
+        where = f" ({printable(record['section'])})" if record.get("section") else ""
+        print(f"{when}  {record['skill']} {record.get('skill_version', '')}{where}  "
+              f"{record['outcome']}/{record['severity']}  [{record.get('tenant') or '-'}]")
+        print(f"  went wrong: {printable(record['what_went_wrong'])}")
+        if record.get("suggested_fix"):
+            print(f"  fix:        {printable(record['suggested_fix'])}")
+    print(f"{len(found)} suggestion(s) in the last {args.days} days.")
     return 0
 
 
@@ -909,5 +978,6 @@ def main(argv: list[str] | None = None) -> int:
     add_oauth_commands(sub)
     add_db_commands(sub)
     add_insight_commands(sub)
+    add_suggestion_commands(sub)
     args = parser.parse_args(argv)
     return args.func(args)

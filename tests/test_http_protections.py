@@ -46,10 +46,8 @@ from _mcp_http_helpers import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).parent / "fixtures" / "skill_run_example.json"
 FREE_TEXT = "zz-free-text-from-the-feedback-store-zz"
-PHASE5_TOOLS = {"search_skills", "list_skills", "list_themes", "get_skill", "fence_value",
-                "browse_skills", "audit_hub",
-                "record_run_trace", "record_ui_event", "check_skill_health",
-                "record_recipe_signal", "share_recipe"}
+PHASE5_TOOLS = {"find_skills", "read_skill", "browse_skills", "record", "skill_health",
+                "suggest_fix"}
 
 
 @pytest.fixture(autouse=True)
@@ -129,7 +127,7 @@ def test_default_tool_set_is_the_phase5_set(launch, hub):
     tools = tool_names(authed(launch(hub)))
     assert set(tools) == PHASE5_TOOLS
     # Remote mode: check_skill_health is listed with 'plugin' required.
-    assert "plugin" in tools["check_skill_health"]["inputSchema"]["required"]
+    assert "plugin" in tools["skill_health"]["inputSchema"]["required"]
 
 
 @pytest.mark.parametrize("tool, arguments", [
@@ -147,13 +145,14 @@ def test_gated_tools_are_refused_by_default(launch, hub, tmp_path, tool, argumen
     assert not (tmp_path / "installed").exists()
 
 
-def test_explicit_tools_reenable_a_gated_tool(launch, hub):
-    client = authed(launch(hub, tools=frozenset(PHASE5_TOOLS | {"record_feedback"})))
-    assert set(tool_names(client)) == PHASE5_TOOLS | {"record_feedback"}
+def test_old_free_text_tools_stay_off_over_http_even_when_named(launch, hub, tmp_path):
+    client = authed(launch(hub, tools=frozenset({"record_feedback", "propose_improvement"})))
+    assert set(tool_names(client)) == {"suggest_fix"}
     body = rpc(client, call("record_feedback", {
         "skill_name": "rollback", "skill_version": "1.0.0", "outcome": "partial",
         "severity": "minor", "what_didnt": "step 2"}))
-    assert body["result"]["isError"] is False
+    assert body["error"] == {"code": -32602, "message": "Unknown tool"}
+    assert not list((tmp_path / "feedback").glob("rollback*"))  # the local store untouched
 
 
 def test_library_callers_get_remote_mode_and_default_tools(hub):
@@ -205,7 +204,9 @@ def _post(host, port, body, session=None):
 
 @pytest.mark.parametrize("extra, expected", [
     ([], PHASE5_TOOLS),
-    (["--tools", "record_feedback,search_skills"], {"record_feedback", "search_skills"}),
+    (["--tools", "suggest_fix,find_skills"], {"suggest_fix", "find_skills"}),
+    # Retired names still select their successors, with a warning.
+    (["--tools", "record_feedback,search_skills"], {"suggest_fix", "find_skills"}),
 ])
 def test_cli_http_tool_set(hub, tmp_path, extra, expected):
     proc, host, port = _serve_cli(["--skills-dir", str(hub), *extra], tmp_path)
@@ -248,10 +249,10 @@ def test_free_text_never_served_over_http(launch, hub, queued_free_text):
     session = client.initialize()
     seen = []
     for message in (
-        call("get_skill", {"name": "rollback"}),
-        call("check_skill_health", {"skill_name": "rollback", "plugin": "chief-of-staff"}),
-        call("search_skills", {"query": "rollback"}),
-        call("list_skills", {}),
+        call("read_skill", {"name": "rollback"}),
+        call("skill_health", {"skill_name": "rollback", "plugin": "chief-of-staff"}),
+        call("find_skills", {"query": "rollback"}),
+        call("find_skills", {}),
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
     ):
         status, _, data = client.post(message, session)
@@ -261,7 +262,7 @@ def test_free_text_never_served_over_http(launch, hub, queued_free_text):
     skill = tool_result(json.loads(seen[0]))
     assert "health" not in skill
     health = tool_result(json.loads(seen[1]))
-    assert set(health) == {"skill", "plugin", "runs"}
+    assert set(health) == {"skill", "plugin", "runs", "suggestions"}
 
 
 @pytest.mark.parametrize("arguments", [
@@ -373,9 +374,9 @@ def test_healthz_feedback_only(launch):
     assert status == 200
     body = json.loads(data)
     assert body["skills"] == 0
-    # Feedback-only: the hub tools are gone, leaving the run-trace, UI event,
-    # health and recipe tools.
-    assert body["tools"] == 5
+    # Feedback-only: the hub tools are gone, leaving record, skill_health and
+    # suggest_fix.
+    assert body["tools"] == 3
 
 
 def test_storage_errors_are_not_leaked_to_the_http_caller(hub, tmp_path):

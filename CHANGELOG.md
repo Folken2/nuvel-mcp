@@ -12,6 +12,43 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Changed
+
+- **Fifteen tools are now six**, each with one job, all on by default over HTTP
+  and stdio: `find_skills` (was `search_skills`, `list_skills`, `list_themes`),
+  `read_skill` (was `get_skill`), `browse_skills`, `record` (was
+  `record_run_trace`, `record_ui_event`, `record_recipe_signal`,
+  `share_recipe`; the document's `schema` field says which), `skill_health`
+  (was `check_skill_health`) and `suggest_fix` (was `record_feedback` and
+  `propose_improvement`). Over HTTP `tools/list` is 12.7 KB instead of 25.6 KB
+  (about 3,400 tokens instead of 7,000).
+- `suggest_fix` works over HTTP: suggestions are screened (emails, URLs, phone
+  numbers and long numbers refused by field), kept 90 days for the operator
+  (`nuvel-mcp suggestions list`), counted for their sender in `skill_health`,
+  and never logged, relayed or filed automatically. On stdio it writes the local
+  feedback store and proposes the fix as before. New table `suggestions`
+  (migration 0006).
+- `record` carries no document schemas in its definition: they are resources at
+  `schema://nuvel/<name>/<version>`, and a rejected document comes back with its
+  schema.
+- The skill browser reads with `read_skill` and records its visit with `record`.
+- The tasks extension is declared only when a tool runs as a task; no shipped
+  tool does now.
+
+### Deprecated
+
+- The old tool names still work for one release, unlisted, each as the tool
+  that replaced it, in calls and in `--tools` (with a warning); the server logs
+  the first call to each. `record_feedback` and `propose_improvement` answer on
+  stdio only. They all go in the release after this one.
+
+### Removed
+
+- `install_skill` and `nuvel_mcp.installer`: hosts load skills from the server.
+  `NUVEL_SKILLS_INSTALL_DIR` is no longer read.
+- `audit_hub` (the server logs the skills it leaves out when it starts) and
+  `fence_value`.
+
 ### Added
 
 - Every tool has a `title`, behaviour annotations (`readOnlyHint`,
@@ -26,7 +63,7 @@ From here on the package is versioned and released on its own.
 
 ### Changed
 
-- `get_skill` returns at most 60,000 characters of a `SKILL.md`; a longer one
+- `read_skill` returns at most 60,000 characters of a `SKILL.md`; a longer one
   is cut at a line and says so (`truncated`, `total_chars`, `sections`).
 
 ### Fixed

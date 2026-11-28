@@ -527,20 +527,15 @@ def test_requests_without_a_token_are_401_on_both_transports(client):
 
 
 def test_every_tool_works_with_a_token_when_opted_in(server_factory, tmp_path):
-    # Gated tools (free text, filesystem writes) need an explicit --tools.
     client = server_factory(tools=frozenset(TOOLS))
     session = client.initialize()
-    args = {"search_skills": {"query": "rollback"}, "list_skills": {}, "list_themes": {},
-            "get_skill": {"name": "rollback"},
-            "install_skill": {"name": "rollback", "target_dir": str(tmp_path / "installed")},
-            "fence_value": {"value": "v"},
-            "propose_improvement": PROPOSAL,
-            "record_feedback": {"skill_name": "rollback", "skill_version": "1.0.0",
-                                "outcome": "partial", "severity": "minor",
-                                "what_didnt": "step 2 was unclear"},
-            "check_skill_health": {"skill_name": "rollback", "plugin": "chief-of-staff"},
-            "record_run_trace": {"trace": json.loads(
-                (Path(__file__).parent / "fixtures" / "skill_run_example.json").read_text())}}
+    args = {"find_skills": {"query": "rollback"}, "read_skill": {"name": "rollback"},
+            "browse_skills": {},
+            "record": {"document": json.loads(
+                (Path(__file__).parent / "fixtures" / "skill_run_example.json").read_text())},
+            "skill_health": {"skill_name": "rollback", "plugin": "chief-of-staff"},
+            "suggest_fix": {"skill_name": "rollback", "outcome": "partial", "severity": "minor",
+                            "what_went_wrong": "step 2 was unclear"}}
     assert set(args) == set(TOOLS)
     for tool, arguments in args.items():
         status, _, data = client.post(_call(tool, arguments), session)

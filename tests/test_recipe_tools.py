@@ -386,30 +386,21 @@ def test_missing_argument_rejected(tmp_path):
         assert json.loads(res["content"][0]["text"])["status"] == "rejected"
 
 
-def test_tools_listed_with_descriptions(tmp_path):
-    assert {"record_recipe_signal", "share_recipe"} <= FEEDBACK_TOOLS
+def test_recipes_go_through_record(tmp_path):
     s = SkillsMCPServer(None, feedback_dir=tmp_path)
-    tools = {t["name"]: t for t in s.handle_tools_list({})["tools"]}
-    sig, rec = tools["record_recipe_signal"], tools["share_recipe"]
-    assert sig["inputSchema"]["required"] == ["signal"]
-    assert rec["inputSchema"]["required"] == ["recipe"]
-    assert "content-free" in sig["description"]
-    assert "tenant" in sig["description"]
-    for word in ("nuvel.recipe/3", "structure", "slots", "stats", "'text'", "step_notes", "narrative",
-                 "placeholder", "masked", "server", "tenant", "masking", "duplicate"):
-        assert word in rec["description"]
-    assert "nuvel.recipe/1" not in rec["description"] and "nuvel.recipe/2" not in rec["description"]
-    props = rec["inputSchema"]["properties"]["recipe"]["properties"]
-    assert "narrative" in props["text"]["properties"] and "slots" in props["steps"]["items"]["properties"]
-    assert "stats" in props and "narrative" not in props
+    tool = {t["name"]: t for t in s.handle_tools_list({})["tools"]}["record"]
+    schemas = tool["inputSchema"]["properties"]["document"]["properties"]["schema"]["enum"]
+    assert {"nuvel.recipe_signal/2", "nuvel.recipe/3"} <= set(schemas)
+    for word in ("'text'", "placeholder", "{person}", "masks", "tenant", "masking", "duplicate"):
+        assert word in tool["description"]
+    assert "nuvel.recipe/1" not in tool["description"] and "nuvel.recipe/2" not in tool["description"]
 
 
-def test_tools_served_in_remote_mode(tmp_path):
-    assert {"record_recipe_signal", "share_recipe"} <= HTTP_DEFAULT_TOOLS
+def test_record_is_served_in_remote_mode(tmp_path):
+    assert "record" in HTTP_DEFAULT_TOOLS
     s = SkillsMCPServer(None, feedback_dir=tmp_path)
     s.enable_remote_mode()
-    names = {t["name"] for t in s.handle_tools_list({})["tools"]}
-    assert {"record_recipe_signal", "share_recipe"} <= names
+    assert "record" in {t["name"] for t in s.handle_tools_list({})["tools"]}
 
 
 class _Broken:
