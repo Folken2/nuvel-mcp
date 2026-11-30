@@ -296,6 +296,12 @@ per-client `connector_url` (`$NUVEL_MCP_PUBLIC_URL/mcp/k/<key>`) once; add
 `--expires-in DAYS` for a key that stops working after that long. To rotate a
 key, issue a new one, hand it out, then `client delete` the old client.
 
+With `NUVEL_OAUTH_LOGIN=none` the server publishes no OAuth discovery
+(`/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`
+answer 404, and a 401 names no `resource_metadata`), so a host adding a key URL
+never starts a sign-in it can't finish. Operator-issued clients call `/token`
+directly, as above.
+
 Over HTTP every tool is on by default; `--tools` narrows the set. The tenant
 of each recorded document and suggestion is the OAuth `client_id`.
 

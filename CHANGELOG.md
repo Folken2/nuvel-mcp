@@ -12,6 +12,16 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-11-30
+
+### Fixed
+
+- With `NUVEL_OAUTH_LOGIN=none`, a connector added with a URL key failed with a
+  registration error: the server still published OAuth discovery, so the host
+  started a sign-in, then found no `/register`. In that mode the two
+  `/.well-known/oauth-*` documents now answer 404 and a 401 names no
+  `resource_metadata`. `client_credentials` at `/token` is unchanged.
+
 ## [0.7.0] - 2026-11-29
 
 MCP 2026-07-28 alongside the earlier versions, the Skills, Apps and Tasks
@@ -250,7 +260,8 @@ extensions, and six tools instead of fifteen. Before upgrading:
   it is older than any filesystem's timestamp granularity, and the size
   must match as well.
 
-[Unreleased]: https://github.com/Folken2/nuvel-mcp/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Folken2/nuvel-mcp/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/Folken2/nuvel-mcp/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Folken2/nuvel-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Folken2/nuvel-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Folken2/nuvel-mcp/releases/tag/v0.5.0

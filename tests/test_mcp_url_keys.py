@@ -248,20 +248,27 @@ def test_none_mode_has_no_interactive_routes(none_httpd, method, path):
     assert Client(none_httpd).request(method, path, {})[0] == 404
 
 
-def test_none_mode_metadata_and_client_credentials(none_httpd):
+@pytest.mark.parametrize("path", ["/.well-known/oauth-protected-resource",
+                                  "/.well-known/oauth-protected-resource/mcp",
+                                  "/.well-known/oauth-authorization-server"])
+def test_none_mode_serves_no_discovery(none_httpd, path):
+    # A host that finds OAuth metadata (even after a key request succeeded)
+    # tries to register and sign in, which login=none cannot offer.
+    assert Client(none_httpd).request("GET", path)[0] == 404
+
+
+def test_none_mode_client_credentials(none_httpd):
     anon = Client(none_httpd)
-    meta = json.loads(anon.request("GET", "/.well-known/oauth-authorization-server")[2])
-    assert "authorization_endpoint" not in meta and "registration_endpoint" not in meta
-    assert meta["grant_types_supported"] == ["client_credentials"]
     record, secret = none_httpd.oauth.create_client("svc")
     status, body = client_credentials(anon, record["client_id"], secret)
     assert status == 200
     assert Client(none_httpd, body["access_token"]).post(INIT)[0] == 200
 
 
-def test_none_mode_bearer_401_still_points_at_metadata(none_httpd):
+def test_none_mode_bearer_401_names_no_metadata(none_httpd):
     status, headers, _ = Client(none_httpd).post(INIT)
-    assert status == 401 and "resource_metadata=" in headers["WWW-Authenticate"]
+    assert status == 401 and headers["WWW-Authenticate"].startswith("Bearer")
+    assert "resource_metadata=" not in headers["WWW-Authenticate"]
 
 
 # --- CLI -------------------------------------------------------------------------
