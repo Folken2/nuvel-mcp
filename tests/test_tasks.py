@@ -513,6 +513,24 @@ def test_a_listener_hears_the_questions(server):
     server.subscriptions.close(opened.subscription)
 
 
+@pytest.mark.parametrize("outcome", [
+    {"status": "input_required", "input_requests": _question("k", "?")},
+    {"status": "completed", "result": {"content": []}},
+])
+def test_settle_rereads_a_task_its_worker_just_left(tmp_path, outcome):
+    # tasks/get read the record while it was working; the worker then stored its
+    # outcome and left _live. The stale copy must not fail the stored task.
+    from nuvel_mcp.tasks.store import LocalTaskStore, new_record as record_for
+
+    store = LocalTaskStore(tmp_path)
+    runner = task_runner.TaskRunner(lambda: store, workers=1)
+    stale = record_for("8" * 32, None, "x", 60, runner.run_id)
+    store.create(stale)
+    store.update("8" * 32, outcome)
+    assert runner.settle(dict(stale))["status"] == outcome["status"]
+    assert store.get("8" * 32)["status"] == outcome["status"]
+
+
 def test_a_broken_input_hook_still_ends_the_task(tmp_path):
     from nuvel_mcp.tasks.store import LocalTaskStore, new_record as record_for
 

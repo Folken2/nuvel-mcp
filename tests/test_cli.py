@@ -89,6 +89,15 @@ def test_module_entrypoint_runs_help(capsys):
     assert e.value.code == 0 and "--feedback-dir" in capsys.readouterr().out
 
 
+def test_serve_help_names_no_retired_tool(capsys):
+    import re
+    from nuvel_mcp.cli import main
+    from nuvel_mcp.tool_defs import RETIRED_TOOLS
+    with pytest.raises(SystemExit): main(["serve", "--help"])
+    out = capsys.readouterr().out
+    assert [n for n in RETIRED_TOOLS if re.search(rf"\b{n}\b", out)] == []
+
+
 def test_stdio_path_never_imports_the_mcp_sdk():
     import subprocess
     import sys
