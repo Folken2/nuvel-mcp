@@ -17,6 +17,10 @@ From here on the package is versioned and released on its own.
 - `serve --help` named retired tools in `--feedback-dir` and `--trace-store`
   (`record_feedback`, `check_skill_health`, `record_run_trace`, ...); it now
   names `suggest_fix`, `skill_health` and `record`.
+- A task could end `failed` ("interrupted") right as it moved to
+  `input_required`: `tasks/get` read it while it ran, the worker then stored its
+  new status and stopped, and the stale copy looked orphaned. A task that looks
+  lost is now read again before it is failed.
 
 ## [0.7.1] - 2026-11-30
 

@@ -168,14 +168,20 @@ class TaskRunner:
         """*record*, or failed when its runner is gone: a task working in no live
         process (this one not running it, or another one silent for three
         heartbeats) can't finish."""
-        if record["status"] in TERMINAL or record["status"] == "input_required":
-            return record  # waiting for the client is not running: no worker to lose
         now = time.time() if now is None else now
-        if record.get("runner") == self.run_id:
-            orphaned = not self.is_live(record["task_id"])
-        else:
-            orphaned = now - record.get("heartbeat_at", 0) > 3 * self.heartbeat_s
-        if not orphaned:
+        if not self._orphaned(record, now):
             return record
+        # A worker stores its outcome before it leaves _live, so *record* may be a
+        # copy read while it still ran: read it again before calling it lost.
+        current = self.store().get(record["task_id"])
+        if current is None or not self._orphaned(current, now):
+            return current or record
         return self.store().update(record["task_id"], {
             "status": "failed", "error": INTERRUPTED, "updated_at": now}) or record
+
+    def _orphaned(self, record: dict, now: float) -> bool:
+        if record["status"] in TERMINAL or record["status"] == "input_required":
+            return False  # waiting for the client is not running: no worker to lose
+        if record.get("runner") == self.run_id:
+            return not self.is_live(record["task_id"])
+        return now - record.get("heartbeat_at", 0) > 3 * self.heartbeat_s
