@@ -42,8 +42,11 @@ An unauthenticated request gets ``401`` with
 ``/mcp/k/<key>`` is the Streamable HTTP endpoint for clients that can only be
 given a URL: the operator-issued URL key in the path takes the place of the
 bearer token (see :meth:`OAuthProvider.validate_url_key`). The legacy SSE
-transport has no key form. With ``NUVEL_OAUTH_LOGIN=none`` the interactive
-OAuth routes (/register, /authorize and the login callbacks) are not served.
+transport has no key form. With ``NUVEL_OAUTH_LOGIN=none`` only ``/token`` is
+served: no interactive routes and no discovery documents, and a ``401`` names no
+``resource_metadata``. A host that finds OAuth metadata starts a sign-in, and
+with no sign-in to offer that flow can only fail; URL keys and operator-issued
+clients (which call ``/token`` directly) need no discovery.
 ``make_server(..., no_auth=True)`` (``--no-auth``) turns all of this off for
 loopback development.
 
@@ -1148,7 +1151,8 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         params = []
         if error:
             params.append(f'error="{error}"')
-        params.append(f'resource_metadata="{self._resource_metadata_url()}"')
+        if self.server.oauth.config.login_mode != "none":  # no sign-in: nothing to discover
+            params.append(f'resource_metadata="{self._resource_metadata_url()}"')
         if scope:
             params.append(f'scope="{scope}"')
         return {"WWW-Authenticate": "Bearer " + ", ".join(params)}
@@ -1401,13 +1405,11 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         self._handle(route or self._not_found)
 
     def _oauth_routes(self) -> dict:
-        routes = {
-            ("GET", "/.well-known/oauth-protected-resource"): self._get_resource_metadata,
-            ("GET", "/.well-known/oauth-authorization-server"): self._get_as_metadata,
-            ("POST", "/token"): self._post_token,
-        }
+        routes = {("POST", "/token"): self._post_token}
         if self.server.oauth.config.login_mode != "none":
             routes.update({
+                ("GET", "/.well-known/oauth-protected-resource"): self._get_resource_metadata,
+                ("GET", "/.well-known/oauth-authorization-server"): self._get_as_metadata,
                 ("POST", "/register"): self._post_register,
                 ("GET", "/authorize"): self._get_authorize,
                 ("POST", "/authorize"): self._post_authorize,
@@ -1781,7 +1783,7 @@ class McpRequestHandler(BaseHTTPRequestHandler):
     def _get_as_metadata(self) -> None:
         config = self.server.oauth.config
         self._send_json(HTTPStatus.OK, OAuthProvider.authorization_server_metadata(
-            self._origin(), config.login_mode, cimd_supported=config.cimd))
+            self._origin(), cimd_supported=config.cimd))
 
     def _post_register(self) -> None:
         body = self._read_body()

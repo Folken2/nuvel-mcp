@@ -12,6 +12,14 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Fixed
+
+- With `NUVEL_OAUTH_LOGIN=none`, a connector added with a URL key failed with a
+  registration error: the server still published OAuth discovery, so the host
+  started a sign-in, then found no `/register`. In that mode the two
+  `/.well-known/oauth-*` documents now answer 404 and a 401 names no
+  `resource_metadata`. `client_credentials` at `/token` is unchanged.
+
 ## [0.7.0] - 2026-11-29
 
 MCP 2026-07-28 alongside the earlier versions, the Skills, Apps and Tasks

@@ -536,17 +536,7 @@ class OAuthProvider:
         }
 
     @staticmethod
-    def authorization_server_metadata(origin: str, login_mode: str | None = None,
-                                      cimd_supported: bool = False) -> dict:
-        if login_mode == "none":  # no interactive login: operator-issued clients only
-            return {
-                "issuer": origin,
-                "token_endpoint": f"{origin}/token",
-                "scopes_supported": list(SCOPES),
-                "grant_types_supported": ["client_credentials"],
-                "token_endpoint_auth_methods_supported": [
-                    "client_secret_basic", "client_secret_post"],
-            }
+    def authorization_server_metadata(origin: str, cimd_supported: bool = False) -> dict:
         return {
             "issuer": origin,
             "authorization_endpoint": f"{origin}/authorize",
