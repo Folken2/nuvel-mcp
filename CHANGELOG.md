@@ -12,6 +12,12 @@ From here on the package is versioned and released on its own.
 
 ## [Unreleased]
 
+### Fixed
+
+- `serve --help` named retired tools in `--feedback-dir` and `--trace-store`
+  (`record_feedback`, `check_skill_health`, `record_run_trace`, ...); it now
+  names `suggest_fix`, `skill_health` and `record`.
+
 ## [0.7.1] - 2026-11-30
 
 ### Fixed

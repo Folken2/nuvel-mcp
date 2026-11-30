@@ -74,9 +74,9 @@ def add_serve_arguments(parser: argparse.ArgumentParser) -> None:
         "--feedback-dir",
         default=None,
         metavar="DIR",
-        help="The local skill feedback store: record_feedback outcomes, "
-             "propose_improvement's queued proposals, and what "
-             "check_skill_health reads. Kept out of the skills hub so a "
+        help="The local skill feedback store: what suggest_fix records on "
+             "stdio, its queued proposals, and what skill_health reads. "
+             "Kept out of the skills hub so a "
              "read-only git clone still works. Default: $NUVEL_FEEDBACK_DIR, "
              "then ~/.nuvel/feedback.",
     )
@@ -84,12 +84,12 @@ def add_serve_arguments(parser: argparse.ArgumentParser) -> None:
         "--trace-store",
         default="auto",
         metavar="auto|local|postgres|MODULE:FACTORY",
-        help="Where record_run_trace stores traces: 'postgres' "
+        help="Where record stores run traces: 'postgres' "
              "($NUVEL_MCP_DATABASE_URL), 'local' (JSONL under "
              "<feedback-dir>/_runs/) or 'module:factory', a zero-argument "
              "callable returning a TraceStore. Default: auto (postgres when "
-             "NUVEL_MCP_DATABASE_URL is set, else local). record_ui_event "
-             "follows it: postgres with postgres, else JSONL under "
+             "NUVEL_MCP_DATABASE_URL is set, else local). Page visits "
+             "follow it: postgres with postgres, else JSONL under "
              "<feedback-dir>/_ui_events/.",
     )
     parser.add_argument(
